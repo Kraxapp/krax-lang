@@ -1,0 +1,9 @@
+{
+  "name": "krax-lang",
+  "version": "1.0.0",
+  "description": "KraxLua, KraxASM, and KBC1 bytecode compiler, disassembler, preview VM, and C++ header generator for KraxFW / Cardputer-Adv",
+  "type": "module",
+  "scripts": {
+    "kbc:gen": "node --experimental-strip-types scripts/gen-kbc-format.mjs"
+  }
+}
