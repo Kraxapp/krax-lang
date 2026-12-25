@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check zero external dependencies and no parent imports
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+            throw new Error('krax-lang must stay zero-dependency');
+          }
+          for (const f of fs.readdirSync('.').filter((x) => x.endsWith('.ts'))) {
+            const src = fs.readFileSync(f, 'utf8');
+            if (/from\s+['"]\.\.\//.test(src)) {
+              throw new Error('Forbidden parent import in ' + f);
+            }
+          }
+          console.log('Zero-dep & import hygiene OK');
+          EOF
+
+      - name: Smoke-test compiler, disassembler, preview VM, and KbcFormat.hpp codegen
+        run: |
+          node --experimental-strip-types --input-type=module <<'EOF'
+          import { OPCODE_TABLE, SYSCALL_TABLE } from './isa.ts';
+          import { compileAddonToKbc, disassembleKbc } from './compiler.ts';
+          import { Preview } from './preview.ts';
+          const res = compileAddonToKbc(
+            'count = 0\nwhen select\n  count += 1\nend\ndraw\n  text(count)\nend',
+            { name: 'CI Smoke' },
+          );
+          if (!res.ok || !res.bytecode) throw new Error('Compile failed: ' + JSON.stringify(res.errors));
+          const asm = disassembleKbc(res.bytecode);
+          if (!asm.ok) throw new Error('Disasm failed: ' + JSON.stringify(asm.errors));
+          const vm = new Preview(res);
+          vm.run('mount');
+          vm.action = 'select';
+          vm.run('action');
+          if (vm.stopped) throw new Error('Preview stopped unexpectedly: ' + [...vm.notes].join(', '));
+          if (vm.globals[0] !== 1) throw new Error('Expected count=1, got ' + vm.globals[0]);
+          if (vm.commands.length === 0) throw new Error('Expected draw commands');
+          console.log(
+            'OK:',
+            OPCODE_TABLE.length, 'opcodes,',
+            SYSCALL_TABLE.length, 'syscalls,',
+            res.bytecode.length, 'bytes,',
+            vm.commands.length, 'draw ops',
+          );
+          EOF
+          node --experimental-strip-types scripts/gen-kbc-format.mjs --out /tmp/KbcFormat.hpp
+          node --experimental-strip-types scripts/gen-kbc-format.mjs --out /tmp/KbcFormat.hpp --check
