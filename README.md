@@ -1,6 +1,6 @@
 # krax-lang
 
-Open specification, compiler, disassembler, and emulator for **KraxLua**, **KraxASM**, and the **KBC1** bytecode format used by [KraxFW](https://github.com/AmnesiaCode888/KraxFW) on M5Stack Cardputer-Adv (ESP32-S3).
+Open specification, compiler, disassembler, and emulator for **KraxLua**, **KraxASM**, and the **KBC1** bytecode format used by [KraxFW](https://github.com/Kraxapp/KraxFW) on M5Stack Cardputer-Adv (ESP32-S3).
 
 ## Contents
 
