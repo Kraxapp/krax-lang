@@ -1,41 +1,31 @@
 import type { CompileResult } from './compiler.ts'
-import { OP, SYSCALL_BY_ID } from './isa.ts'
+import { MAX_KBC_STACK, OP, SYSCALL_BY_ID, VM_LIMITS } from './isa.ts'
+import { DynamicText, FloatValue, PreviewMemory, scalar, str, truncateUtf8, utf8Enc, type Value } from './preview-memory.ts'
 
-// The board keeps int32 and float32 distinct even when a float is integral.
-// Expose plain numbers to callers and retain the tag on internal operands.
-class FloatValue {
-  readonly value: number
-  constructor(value: number) { this.value = Math.fround(value) }
-  toString() { return String(this.value) }
-}
-type Value = string | number | boolean | null | Value[] | FloatValue
-const scalar = (v: Value) => v instanceof FloatValue ? v.value : v
-const truth = (v: Value) => v === '' || Boolean(scalar(v))
+const truth = (v: Value) => scalar(v) === '' || Boolean(scalar(v))
 const num = (v: Value) => v instanceof FloatValue ? v.value : typeof v === 'number' || typeof v === 'boolean' ? Number(v) : 0
 const int = (v: Value) => Math.min(2147483647, Math.max(-2147483648, Math.trunc(num(v)))) || 0
-const utf8Enc = new TextEncoder()
-function truncateUtf8(value: string, limit: number) {
-  if (value.length * 3 <= limit) return value
-  let bytes = 0
-  let units = 0
-  for (const ch of value) {
-    const cp = ch.codePointAt(0)!
-    bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4
-    if (bytes > limit) break
-    units += ch.length
+
+function substring(text: string, start: number, count?: number) {
+  if (start < 0 || count === 0) return ''
+  let i = 0, first = -1, pos = 0
+  for (const ch of text) {
+    if (i === start) first = pos
+    if (count !== undefined && i >= start + count) break
+    pos += ch.length
+    i++
   }
-  return value.slice(0, units)
+  return first === -1 ? '' : text.slice(first, pos)
 }
-const str = (v: Value, bytes = 95) => truncateUtf8(Array.isArray(v) ? '[array]' : String(v ?? 'nil'), bytes)
 
 function binary(op: number, a: Value, b: Value): Value {
   // Avoid evaluating *every* opcode (including encoding both strings) for each add.
   if (op === OP.EQ) return scalar(a) === scalar(b)
   if (op === OP.NEQ) return scalar(a) !== scalar(b)
-  if (op === OP.CONCAT) return truncateUtf8(str(a, 191) + str(b, 191), 191)
   if (op >= OP.LT && op <= OP.GE) {
-    const strings = typeof a === 'string' && typeof b === 'string'
-    const x = strings ? cmpUtf8Bytes(a, b) : num(a)
+    const left = scalar(a), right = scalar(b)
+    const strings = typeof left === 'string' && typeof right === 'string'
+    const x = strings ? cmpUtf8Bytes(left, right) : num(a)
     const y = strings ? 0 : num(b)
     return op === OP.LT ? x < y : op === OP.LE ? x <= y : op === OP.GT ? x > y : x >= y
   }
@@ -90,12 +80,23 @@ const actionKinds = ['none', 'up', 'down', 'left', 'right', 'select', 'back', 'a
 
 export type Draw = [string, ...(number | string)[]]
 export class Preview {
-  static readonly GAS_LIMIT = 48000
-  static readonly DRAW_LIMIT = 128
+  static readonly GAS_LIMIT = VM_LIMITS.instructions
+  static readonly DRAW_LIMIT = VM_LIMITS.drawCommands
   program: CompileResult
   data: DataView
   globals: Value[] = []
-  commands: Draw[] = []
+  private drawing: Draw[] = []
+  private footer?: Draw
+  private toast?: Draw
+  private toastTime = 0
+  get commands(): Draw[] {
+    const toast = this.toast && ((this.clock - this.toastTime) >>> 0) < 1800 ? this.toast : null
+    if (!this.footer && !toast) return this.drawing
+    const list = this.drawing.slice()
+    if (this.footer) list.push(this.footer)
+    if (toast) list.push(toast)
+    return list
+  }
   notes = new Set<string>()
   sounds: number[][] = []
   led = '#242424'
@@ -116,9 +117,18 @@ export class Preview {
   peakRole = ''
   maxCommands = 0
   storage = new Map<string, string>()
-  frames: { name: string; locals: Value[]; pc: number }[] = []
+  frames: { name: string; locals: Value[]; stack: Value[]; pc: number }[] = []
   private runner?: Generator<void, void>
-  private readonly floatGlobals = new Set<number>()
+  private readonly tags = new Map<number, FloatValue | DynamicText>()
+  private readonly memory = new PreviewMemory(() => this.roots())
+  private *roots() {
+    yield* this.tags.values()
+    yield* this.globals
+    for (const frame of this.frames) {
+      yield* frame.locals
+      yield* frame.stack
+    }
+  }
   private readonly sourceLines = new Map<number, number>()
   private textUsed = 0
   private halted = false
@@ -167,7 +177,7 @@ export class Preview {
       this.gas = Preview.GAS_LIMIT
       this.halted = false
       if (role === 'draw') {
-        this.commands = []
+        this.drawing = []
         this.textUsed = 0
       }
       const args: Value[] = []
@@ -177,7 +187,8 @@ export class Preview {
       } else if (role === 'action') {
         const kind = Math.max(0, actionKinds.indexOf(this.action))
         if (fn.argCount === 2) args.push(null)
-        args.push(kind, this.char, this.repeat)
+        args.push(kind)
+        if (fn.argCount >= 3) args.push(this.memory.text(this.char), this.repeat)
       }
       try {
         yield* this.invoke(fn.index, args, 0, 0)
@@ -188,21 +199,21 @@ export class Preview {
           this.peakGas = used
           this.peakRole = role
         }
-        if (role === 'draw' && this.commands.length > this.maxCommands) {
-          this.maxCommands = this.commands.length
+        if (role === 'draw' && this.drawing.length > this.maxCommands) {
+          this.maxCommands = this.drawing.length
         }
       }
     }
   }
   private *invoke(index: number, args: Value[], baseStack: number, baseLocal: number): Generator<void, Value> {
     const f = this.program.functions[index]
-    if (!f || this.frames.length >= 16) throw Error('Недоступная функция или переполнение стека')
-    if (baseLocal + f.localCount > 256) throw Error('Превышен лимит локальных слотов KraxVM (256)')
+    if (!f || this.frames.length >= VM_LIMITS.frames) throw Error('Недоступная функция или переполнение стека')
+    if (baseLocal + f.localCount > VM_LIMITS.locals) throw Error(`Превышен лимит локальных слотов KraxVM (${VM_LIMITS.locals})`)
     const locals: Value[] = Array(f.localCount).fill(null)
     args.slice(0, f.argCount).forEach((a, i) => (locals[i] = a))
-    const frame = { name: f.name, locals, pc: f.entryPc }
-    this.frames.push(frame)
     const stack: Value[] = []
+    const frame = { name: f.name, locals, stack, pc: f.entryPc }
+    this.frames.push(frame)
     const pop = () => {
       if (!stack.length) throw Error('Stack underflow')
       return stack.pop()!
@@ -218,8 +229,10 @@ export class Preview {
       pc += 2
       return d.getUint16(pc - 2, true)
     }
-    while (pc < f.entryPc + f.codeLen && !this.stopped && !this.halted) {
+    while (!this.stopped && !this.halted) {
       if (pc < f.entryPc || --this.gas < 0) throw Error('Превышен лимит KraxVM')
+      // Falling through a function also consumes one instruction (implicit RET).
+      if (pc >= f.entryPc + f.codeLen) break
       frame.pc = pc
       const mark = this.sourceLines.get(pc)
       if (mark) {
@@ -263,15 +276,14 @@ export class Preview {
           break
         case OP.LOAD_G: {
           const slot = word()
-          const value = this.globals[slot] ?? null
-          stack.push(this.floatGlobals.has(slot) ? new FloatValue(num(value)) : value)
+          stack.push(this.tags.get(slot) ?? this.globals[slot] ?? null)
           break
         }
         case OP.STORE_G: {
           const slot = word()
           const value = pop()
-          if (value instanceof FloatValue) this.floatGlobals.add(slot)
-          else this.floatGlobals.delete(slot)
+          if (value instanceof FloatValue || value instanceof DynamicText) this.tags.set(slot, value)
+          else this.tags.delete(slot)
           this.globals[slot] = scalar(value)
           break
         }
@@ -283,21 +295,33 @@ export class Preview {
           break
         case OP.NEW_ARR: {
           const size = byte()
-          if (size > 32) throw Error('Array limit')
-          stack.push(take(size))
+          if (size > VM_LIMITS.arrayLength) throw Error('Array limit')
+          stack.push(this.memory.array(take(size)))
           break
         }
         case OP.GET_IDX: {
           const i = int(pop()),
             a = pop()
-          stack.push(typeof a === 'string' ? Array.from(a)[i] ?? null : Array.isArray(a) ? a[i] ?? null : null)
+          const raw = scalar(a)
+          if (typeof raw === 'string') {
+            const ch = substring(raw, i, 1)
+            stack.push(ch ? this.memory.text(ch, a) : null)
+          } else stack.push(Array.isArray(a) ? a[i] ?? null : null)
           break
         }
         case OP.SET_IDX: {
           const v = pop(),
             i = int(pop()),
             a = pop()
-          if (Array.isArray(a) && i >= 0 && i < 32) a[i] = v
+          if (Array.isArray(a) && i >= 0 && i < VM_LIMITS.arrayLength) {
+            while (a.length < i) a.push(null)
+            a[i] = v
+          }
+          break
+        }
+        case OP.CONCAT: {
+          const b = pop(), a = pop()
+          stack.push(this.memory.text(truncateUtf8(str(a, 191) + str(b, 191), 191)))
           break
         }
         case OP.NEG: {
@@ -321,18 +345,23 @@ export class Preview {
         }
         case OP.SYS:
         case OP.CALL: {
-          const id = word(),
-            params = take(byte())
+          const id = word(), count = byte()
           if (op === OP.SYS) {
+            if (stack.length < count) throw Error('Stack underflow')
             const sysDef = SYSCALL_BY_ID.get(id)
             if (!sysDef) throw Error(`Неизвестный syscall 0x${id.toString(16).padStart(4, '0')}`)
             const permMask = this.program.header?.permMask ?? 0
             if ((permMask & sysDef.permBit) === 0) {
               throw Error(`Perm denied: ${sysDef.name}`)
             }
-            stack.push(this.sys(sysDef.name, params))
+            // The board keeps syscall operands rooted through allocation.
+            const result = this.sys(sysDef.name, stack.slice(stack.length - count))
+            stack.length -= count
+            stack.push(result)
           } else {
-            stack.push(yield* this.invoke(id, params, baseStack + stack.length, baseLocal + f.localCount))
+            const args = take(count)
+            const result = yield* this.invoke(id, args, baseStack + stack.length, baseLocal + f.localCount)
+            stack.push(result)
           }
           break
         }
@@ -341,20 +370,20 @@ export class Preview {
           stack.push(binary(op, pop(), b))
         }
       }
-      if (baseStack + stack.length > 128) throw Error('Превышен лимит стека KraxVM (128)')
+      if (baseStack + stack.length > MAX_KBC_STACK) throw Error(`Превышен лимит стека KraxVM (${MAX_KBC_STACK})`)
     }
     this.frames.pop()
     return stack.pop() ?? null
   }
   private sys(name: string, args: Value[]): Value {
-    const [a, b, c] = args,
+    const [a, b, c] = args.map(value => value instanceof DynamicText ? value.value : value),
       x = num(a),
       y = num(b)
     switch (name) {
       case 'input.kind':
-        return this.action || 'none'
+        return this.memory.text(this.action || 'none')
       case 'input.ch':
-        return this.char
+        return this.memory.text(this.char)
       case 'input.repeat':
         return this.repeat
       case 'input.g0':
@@ -364,6 +393,16 @@ export class Preview {
         return this.clock | 0
       case 'sys.exit':
         this.stopped = true
+        return null
+      case 'ui.footer': {
+        const hints = args.length === 1 ? [str(a, 47)]
+          : args.slice(0, args.length & ~1).map((v, i) => str(v, i % 2 ? 15 : 11))
+        this.footer = hints.length === 1 && !hints[0] ? undefined : ['ui.footer', ...hints]
+        return null
+      }
+      case 'ui.toast':
+        this.toast = ['ui.toast', str(a, 39), str(b ?? 'info')]
+        this.toastTime = this.clock
         return null
       case 'ui.invalidate':
       case 'power.keep_awake':
@@ -396,7 +435,7 @@ export class Preview {
       case 'power.pct':
         return this.battery
       case 'str.str':
-        return str(a)
+        return this.memory.text(str(a))
       case 'str.num': {
         if (a instanceof FloatValue || typeof a === 'number') return a
         if (typeof a === 'boolean') return Number(a)
@@ -412,11 +451,8 @@ export class Preview {
       case 'str.len':
         return Array.isArray(a) ? a.length : typeof a === 'string' ? utf8Enc.encode(a).length : 0
       case 'str.sub': {
-        if (typeof a !== 'string') return ''
-        const chars = Array.from(a)
-        const start = Math.max(0, int(b))
-        const end = c === undefined ? undefined : start + Math.max(0, int(c))
-        return truncateUtf8(chars.slice(start, end).join(''), 1024)
+        const count = c === undefined ? undefined : Math.max(0, int(c))
+        return this.memory.text(typeof a === 'string' ? substring(a, Math.max(0, int(b)), count) : '')
       }
       case 'math.rand': {
         if (!args.length) return new FloatValue(Math.floor(Math.random() * 16777216) / 16777216)
@@ -443,7 +479,10 @@ export class Preview {
       case 'store.set': {
         const key = (typeof a === 'string' ? a : str(a)).replace(/[\r\n]/g, ' ').replace(/=/g, '_')
         const validKey = key.length > 0 && utf8Enc.encode(key).length <= 47
-        if (name === 'store.get') return (validKey ? this.storage.get(key) : undefined) ?? b ?? null
+        if (name === 'store.get') {
+          const found = validKey ? this.storage.get(key) : undefined
+          return found === undefined ? args[1] ?? null : this.memory.text(found)
+        }
         if (!validKey) return false
         if (b == null) {
           this.storage.delete(key)
@@ -475,7 +514,7 @@ export class Preview {
       default:
         if (name.startsWith('gfx.') || name.startsWith('ui.')) {
           if (name === 'gfx.clear') {
-            this.commands = []
+            this.drawing = []
             this.textUsed = 0
           }
           const visible = args.map(v => typeof scalar(v) === 'number' ? num(v) : str(v))
@@ -489,9 +528,9 @@ export class Preview {
             text(0, 39)
             text(1, name === 'ui.hero' ? 47 : 63)
           }
-          if (this.textUsed > 768) throw Error('Превышен лимит текста на кадр (768 Б)')
-          if (this.commands.length >= Preview.DRAW_LIMIT) throw Error(`Больше ${Preview.DRAW_LIMIT} команд отрисовки`)
-          this.commands.push([name, ...visible])
+          if (this.textUsed > VM_LIMITS.drawTextBytes) throw Error(`Превышен лимит текста на кадр (${VM_LIMITS.drawTextBytes} Б)`)
+          if (this.drawing.length >= Preview.DRAW_LIMIT) throw Error(`Больше ${Preview.DRAW_LIMIT} команд отрисовки`)
+          this.drawing.push([name, ...visible])
           return null
         }
         this.notes.add(name + ' доступно только на устройстве')

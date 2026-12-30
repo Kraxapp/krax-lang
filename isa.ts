@@ -9,6 +9,19 @@ export const KBC_FUNC_DESC_BYTES = 8
 export const MAX_KBC_BYTES = 32768
 export const MAX_KBC_GLOBALS = 128
 export const MAX_KBC_FUNCS = 64
+export const VM_LIMITS = {
+  stack: 128,
+  frames: 16,
+  locals: 256,
+  stringBytes: 2048,
+  strings: 64,
+  arrays: 16,
+  arrayLength: 32,
+  instructions: 48000,
+  drawCommands: 128,
+  drawTextBytes: 768,
+} as const
+export const MAX_KBC_STACK = VM_LIMITS.stack
 export const KBC_ABSENT_FN = 0xffff
 
 export const KBC_FLAG_WANTS_RAW_KEYS = 0x01
@@ -137,56 +150,66 @@ export interface OpcodeDef {
   mnemonic: OpcodeMnemonic
   operand: OperandShape
   bytes: number
+  inputs: number | 'n' | 'argc'
+  outputs: number
   stackEffect: string
   summary: string
 }
 
-export const OPCODE_TABLE: ReadonlyArray<OpcodeDef> = [
-  { code: OP.NOP, mnemonic: 'NOP', operand: 'none', bytes: 1, stackEffect: '0', summary: 'Пустая операция' },
-  { code: OP.HALT, mnemonic: 'HALT', operand: 'none', bytes: 1, stackEffect: '0', summary: 'Немедленный останов VM' },
-  { code: OP.POP, mnemonic: 'POP', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Сбросить верхнее значение со стека' },
-  { code: OP.DUP, mnemonic: 'DUP', operand: 'none', bytes: 1, stackEffect: '+1', summary: 'Дублировать вершину стека' },
-  { code: OP.PUSH_NIL, mnemonic: 'PUSH_NIL', operand: 'none', bytes: 1, stackEffect: '+1', summary: 'Положить nil на стек' },
-  { code: OP.PUSH_TRUE, mnemonic: 'PUSH_TRUE', operand: 'none', bytes: 1, stackEffect: '+1', summary: 'Положить true на стек' },
-  { code: OP.PUSH_FALSE, mnemonic: 'PUSH_FALSE', operand: 'none', bytes: 1, stackEffect: '+1', summary: 'Положить false на стек' },
-  { code: OP.PUSH_I8, mnemonic: 'PUSH_I8', operand: 'i8', bytes: 2, stackEffect: '+1', summary: 'Положить 8-битное знаковое целое (-128..127)' },
-  { code: OP.PUSH_I32, mnemonic: 'PUSH_I32', operand: 'i32', bytes: 5, stackEffect: '+1', summary: 'Положить 32-битное знаковое целое (little-endian)' },
-  { code: OP.PUSH_F32, mnemonic: 'PUSH_F32', operand: 'f32', bytes: 5, stackEffect: '+1', summary: 'Положить IEEE 754 float32 (little-endian)' },
-  { code: OP.PUSH_STR, mnemonic: 'PUSH_STR', operand: 'u16', bytes: 3, stackEffect: '+1', summary: 'Положить строку из пула по индексу u16' },
-  { code: OP.LOAD_L, mnemonic: 'LOAD_L', operand: 'u8', bytes: 2, stackEffect: '+1', summary: 'Прочитать локальную переменную (слот u8)' },
-  { code: OP.STORE_L, mnemonic: 'STORE_L', operand: 'u8', bytes: 2, stackEffect: '-1', summary: 'Снять значение со стека и записать в локальный слот u8' },
-  { code: OP.LOAD_G, mnemonic: 'LOAD_G', operand: 'u16', bytes: 3, stackEffect: '+1', summary: 'Прочитать глобальную переменную (слот u16)' },
-  { code: OP.STORE_G, mnemonic: 'STORE_G', operand: 'u16', bytes: 3, stackEffect: '-1', summary: 'Снять значение со стека и записать в глобальный слот u16' },
-  { code: OP.NEW_ARR, mnemonic: 'NEW_ARR', operand: 'u8', bytes: 2, stackEffect: '-n+1', summary: 'Создать массив из N верхних элементов стека' },
-  { code: OP.GET_IDX, mnemonic: 'GET_IDX', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Снять idx и arr, положить arr[idx]' },
-  { code: OP.SET_IDX, mnemonic: 'SET_IDX', operand: 'none', bytes: 1, stackEffect: '-3', summary: 'Снять val, idx, arr и записать arr[idx] = val' },
-  { code: OP.ADD, mnemonic: 'ADD', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Сложение a + b' },
-  { code: OP.SUB, mnemonic: 'SUB', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Вычитание a - b' },
-  { code: OP.MUL, mnemonic: 'MUL', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Умножение a * b' },
-  { code: OP.DIV, mnemonic: 'DIV', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Деление a / b' },
-  { code: OP.MOD, mnemonic: 'MOD', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Остаток a % b' },
-  { code: OP.NEG, mnemonic: 'NEG', operand: 'none', bytes: 1, stackEffect: '0', summary: 'Унарный минус -a' },
-  { code: OP.EQ, mnemonic: 'EQ', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Равенство a == b' },
-  { code: OP.NEQ, mnemonic: 'NEQ', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Неравенство a ~= b' },
-  { code: OP.LT, mnemonic: 'LT', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Меньше a < b' },
-  { code: OP.LE, mnemonic: 'LE', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Меньше или равно a <= b' },
-  { code: OP.GT, mnemonic: 'GT', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Больше a > b' },
-  { code: OP.GE, mnemonic: 'GE', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Больше или равно a >= b' },
-  { code: OP.NOT, mnemonic: 'NOT', operand: 'none', bytes: 1, stackEffect: '0', summary: 'Логическое отрицание not a' },
-  { code: OP.CONCAT, mnemonic: 'CONCAT', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Конкатенация строк a .. b' },
-  { code: OP.BAND, mnemonic: 'BAND', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Побитовое И a & b' },
-  { code: OP.BOR, mnemonic: 'BOR', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Побитовое ИЛИ a | b' },
-  { code: OP.BXOR, mnemonic: 'BXOR', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Побитовое XOR a ^ b' },
-  { code: OP.BNOT, mnemonic: 'BNOT', operand: 'none', bytes: 1, stackEffect: '0', summary: 'Побитовое НЕ ~a' },
-  { code: OP.SHL, mnemonic: 'SHL', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Сдвиг влево a << b' },
-  { code: OP.SHR, mnemonic: 'SHR', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Логический сдвиг вправо a >> b с заполнением нулями' },
-  { code: OP.JMP, mnemonic: 'JMP', operand: 'rel16', bytes: 3, stackEffect: '0', summary: 'Безусловный относительный переход (next_pc + i16)' },
-  { code: OP.JZ, mnemonic: 'JZ', operand: 'rel16', bytes: 3, stackEffect: '-1', summary: 'Переход, если вершина стека false/nil/0' },
-  { code: OP.JNZ, mnemonic: 'JNZ', operand: 'rel16', bytes: 3, stackEffect: '-1', summary: 'Переход, если вершина стека истинна' },
-  { code: OP.CALL, mnemonic: 'CALL', operand: 'call', bytes: 4, stackEffect: '-argc+1', summary: 'Вызов функции KraxVM по индексу u16 с argc аргументами' },
-  { code: OP.RET, mnemonic: 'RET', operand: 'none', bytes: 1, stackEffect: '-1', summary: 'Возврат значения из функции' },
-  { code: OP.SYS, mnemonic: 'SYS', operand: 'sys', bytes: 4, stackEffect: '-argc+1', summary: 'Системный вызов железа/SDK (u16 sysId, u8 argc)' },
+const opcodeDefinitions: ReadonlyArray<Omit<OpcodeDef, 'stackEffect'>> = [
+  { code: OP.NOP, mnemonic: 'NOP', operand: 'none', bytes: 1, inputs: 0, outputs: 0, summary: 'Пустая операция' },
+  { code: OP.HALT, mnemonic: 'HALT', operand: 'none', bytes: 1, inputs: 0, outputs: 0, summary: 'Немедленный останов VM' },
+  { code: OP.POP, mnemonic: 'POP', operand: 'none', bytes: 1, inputs: 1, outputs: 0, summary: 'Сбросить верхнее значение со стека' },
+  { code: OP.DUP, mnemonic: 'DUP', operand: 'none', bytes: 1, inputs: 1, outputs: 2, summary: 'Дублировать вершину стека' },
+  { code: OP.PUSH_NIL, mnemonic: 'PUSH_NIL', operand: 'none', bytes: 1, inputs: 0, outputs: 1, summary: 'Положить nil на стек' },
+  { code: OP.PUSH_TRUE, mnemonic: 'PUSH_TRUE', operand: 'none', bytes: 1, inputs: 0, outputs: 1, summary: 'Положить true на стек' },
+  { code: OP.PUSH_FALSE, mnemonic: 'PUSH_FALSE', operand: 'none', bytes: 1, inputs: 0, outputs: 1, summary: 'Положить false на стек' },
+  { code: OP.PUSH_I8, mnemonic: 'PUSH_I8', operand: 'i8', bytes: 2, inputs: 0, outputs: 1, summary: 'Положить 8-битное знаковое целое (-128..127)' },
+  { code: OP.PUSH_I32, mnemonic: 'PUSH_I32', operand: 'i32', bytes: 5, inputs: 0, outputs: 1, summary: 'Положить 32-битное знаковое целое (little-endian)' },
+  { code: OP.PUSH_F32, mnemonic: 'PUSH_F32', operand: 'f32', bytes: 5, inputs: 0, outputs: 1, summary: 'Положить IEEE 754 float32 (little-endian)' },
+  { code: OP.PUSH_STR, mnemonic: 'PUSH_STR', operand: 'u16', bytes: 3, inputs: 0, outputs: 1, summary: 'Положить строку из пула по индексу u16' },
+  { code: OP.LOAD_L, mnemonic: 'LOAD_L', operand: 'u8', bytes: 2, inputs: 0, outputs: 1, summary: 'Прочитать локальную переменную (слот u8)' },
+  { code: OP.STORE_L, mnemonic: 'STORE_L', operand: 'u8', bytes: 2, inputs: 1, outputs: 0, summary: 'Снять значение со стека и записать в локальный слот u8' },
+  { code: OP.LOAD_G, mnemonic: 'LOAD_G', operand: 'u16', bytes: 3, inputs: 0, outputs: 1, summary: 'Прочитать глобальную переменную (слот u16)' },
+  { code: OP.STORE_G, mnemonic: 'STORE_G', operand: 'u16', bytes: 3, inputs: 1, outputs: 0, summary: 'Снять значение со стека и записать в глобальный слот u16' },
+  { code: OP.NEW_ARR, mnemonic: 'NEW_ARR', operand: 'u8', bytes: 2, inputs: 'n', outputs: 1, summary: 'Создать массив из N верхних элементов стека' },
+  { code: OP.GET_IDX, mnemonic: 'GET_IDX', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Снять idx и arr, положить arr[idx]' },
+  { code: OP.SET_IDX, mnemonic: 'SET_IDX', operand: 'none', bytes: 1, inputs: 3, outputs: 0, summary: 'Снять val, idx, arr и записать arr[idx] = val' },
+  { code: OP.ADD, mnemonic: 'ADD', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Сложение a + b' },
+  { code: OP.SUB, mnemonic: 'SUB', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Вычитание a - b' },
+  { code: OP.MUL, mnemonic: 'MUL', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Умножение a * b' },
+  { code: OP.DIV, mnemonic: 'DIV', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Деление a / b' },
+  { code: OP.MOD, mnemonic: 'MOD', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Остаток a % b' },
+  { code: OP.NEG, mnemonic: 'NEG', operand: 'none', bytes: 1, inputs: 1, outputs: 1, summary: 'Унарный минус -a' },
+  { code: OP.EQ, mnemonic: 'EQ', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Равенство a == b' },
+  { code: OP.NEQ, mnemonic: 'NEQ', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Неравенство a ~= b' },
+  { code: OP.LT, mnemonic: 'LT', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Меньше a < b' },
+  { code: OP.LE, mnemonic: 'LE', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Меньше или равно a <= b' },
+  { code: OP.GT, mnemonic: 'GT', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Больше a > b' },
+  { code: OP.GE, mnemonic: 'GE', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Больше или равно a >= b' },
+  { code: OP.NOT, mnemonic: 'NOT', operand: 'none', bytes: 1, inputs: 1, outputs: 1, summary: 'Логическое отрицание not a' },
+  { code: OP.CONCAT, mnemonic: 'CONCAT', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Конкатенация строк a .. b' },
+  { code: OP.BAND, mnemonic: 'BAND', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Побитовое И a & b' },
+  { code: OP.BOR, mnemonic: 'BOR', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Побитовое ИЛИ a | b' },
+  { code: OP.BXOR, mnemonic: 'BXOR', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Побитовое XOR a ^ b' },
+  { code: OP.BNOT, mnemonic: 'BNOT', operand: 'none', bytes: 1, inputs: 1, outputs: 1, summary: 'Побитовое НЕ ~a' },
+  { code: OP.SHL, mnemonic: 'SHL', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Сдвиг влево a << b' },
+  { code: OP.SHR, mnemonic: 'SHR', operand: 'none', bytes: 1, inputs: 2, outputs: 1, summary: 'Логический сдвиг вправо a >> b с заполнением нулями' },
+  { code: OP.JMP, mnemonic: 'JMP', operand: 'rel16', bytes: 3, inputs: 0, outputs: 0, summary: 'Безусловный относительный переход (next_pc + i16)' },
+  { code: OP.JZ, mnemonic: 'JZ', operand: 'rel16', bytes: 3, inputs: 1, outputs: 0, summary: 'Переход, если вершина стека false/nil/0' },
+  { code: OP.JNZ, mnemonic: 'JNZ', operand: 'rel16', bytes: 3, inputs: 1, outputs: 0, summary: 'Переход, если вершина стека истинна' },
+  { code: OP.CALL, mnemonic: 'CALL', operand: 'call', bytes: 4, inputs: 'argc', outputs: 1, summary: 'Вызов функции KraxVM по индексу u16 с argc аргументами' },
+  { code: OP.RET, mnemonic: 'RET', operand: 'none', bytes: 1, inputs: 0, outputs: 0, summary: 'Вернуть верхнее значение или nil, если стек пуст' },
+  { code: OP.SYS, mnemonic: 'SYS', operand: 'sys', bytes: 4, inputs: 'argc', outputs: 1, summary: 'Системный вызов железа/SDK (u16 sysId, u8 argc)' },
 ]
+
+export const OPCODE_TABLE: ReadonlyArray<OpcodeDef> = opcodeDefinitions.map(def => {
+  const { code, inputs, outputs } = def
+  const effect = typeof inputs === 'number' ? outputs - inputs : 0
+  const stackEffect = code === OP.RET ? '0 / -1' : typeof inputs === 'string'
+    ? '-' + inputs + '+' + outputs : (effect > 0 ? '+' : '') + effect
+  return { ...def, stackEffect }
+})
 
 export const OPCODE_BY_CODE = new Map<number, OpcodeDef>(OPCODE_TABLE.map((o) => [o.code, o]))
 export const OPCODE_BY_NAME = new Map<string, OpcodeDef>(OPCODE_TABLE.map((o) => [o.mnemonic, o]))

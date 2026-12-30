@@ -48,11 +48,17 @@ See [KRAXLUA.md](./KRAXLUA.md) for the full language guide (`when`/`draw`/`count
 | `lua-lexer.ts` / `lua-parser.ts` / `lua-compiler.ts` | KraxLua lexer, AST parser, and bytecode compiler |
 | `kasm.ts` | KraxASM + `.hex`/`.db` assembler |
 | `packer.ts` / `validate.ts` / `disasm.ts` / `types.ts` | KBC1 packer, instruction validation, disassembler, and shared TypeScript types |
-| `preview.ts` | Headless KraxVM emulator for browser and Node |
+| `preview.ts` / `preview-memory.ts` | Headless KraxVM emulator, allocation limits, and value formatting |
 | `widgets.ts` / `docs-data.ts` / `reference.ts` | UI widget snippets and documentation metadata |
 | `scripts/gen-kbc-format.mjs` | Generates `KbcFormat.hpp` for `KraxFW` directly from `isa.ts` |
 
 Run `npm test` with Node.js 22.19 or later. The regression suite checks the bundled examples, source diagnostics, VM limits, numeric semantics, and KBC1 validation without installing dependencies.
+
+## Validation and runtime limits
+
+The assembler, compiler, and disassembler check both sides of each reachable branch in every function. Instructions must have enough operands. Paths that merge at a nonterminal instruction must have the same stack depth. An empty `RET` returns nil. Runtime checks still apply to nested calls and recursion.
+
+`VM_LIMITS` and the opcode table in `isa.ts` feed both the emulator and the generated board header. The operand stack holds 128 values across calls. The VM has 16 frames, 256 local slots, 16 arrays of up to 32 elements and 64 dynamic strings sharing 2 KiB. Literals refer to the constant pool. The preview releases unreachable strings and arrays under allocation pressure, including cycles. Each hook has a budget of 48,000 instructions. The display list holds 128 commands and 768 bytes of text per frame.
 
 ## C++ Header Codegen
 

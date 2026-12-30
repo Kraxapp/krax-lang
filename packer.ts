@@ -14,7 +14,8 @@ import type { KbcHeaderInfo, KraxSourceMode, PackInput } from './types.ts'
 import { validateCode } from './validate.ts'
 
 export const textEncoder = new TextEncoder()
-export const textDecoder = new TextDecoder()
+// KBC strings have explicit boundaries. A leading BOM belongs to the string.
+export const textDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 export function detectSourceMode(source: string): KraxSourceMode {
   const lines = source.split(/\r?\n/)
@@ -52,6 +53,7 @@ export function packKbcBinary(input: PackInput): { bytes: Uint8Array | null; hea
   }
 
   if (input.strings.some(s => s.includes('\0'))) errors.push('Строка KBC1 не может содержать нулевой байт')
+  if (input.strings.some(s => /[\uD800-\uDFFF]/u.test(s))) errors.push('Строка KBC1 содержит непарный суррогат Unicode')
   const encodedStrs = input.strings.map((s) => textEncoder.encode(s))
   const strOffsets: number[] = []
   let strPoolBytes = 0

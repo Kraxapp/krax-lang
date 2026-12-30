@@ -74,12 +74,37 @@ test('KraxASM rejects operands and raw bytes that cannot run on KBC1', () => {
     'LOAD_L 255', 'PUSH_STR 222', 'CALL 52 0', 'JMP 32768', 'JMP 1\nPUSH_I8 1',
     'start: NOP\nstart: RET', 'SYS ui.width 1', '.hex ff', '.hex 08 01',
     '.hex 2b 20 00 03', 'PUSH_STR "unterminated', 'NEW_ARR 33', 'PUSH_F32 Infinity',
+    'PUSH_NIL 42', 'NOP 0', 'PUSH_I8 1 2', 'SYS ui.width 0 0', '.flags -1', '.flags 256',
+    '.str item "a"\n.str item "b"', '.entry on_mount\n.entry on_mount', '.globals 8 9', '.hex',
+    'PUSH_STR ""\n.desc "oops"',
     'JMP elsewhere\n.fn other\nelsewhere: RET',
   ]) {
     const b = build('.fn on_mount\n' + body)
     assert.equal(b.ok, false, body)
     assert.equal(b.bytecode, null, body)
   }
+})
+
+test('validate stack requirements on reachable paths, conditional joins and loop back-edges', () => {
+  for (const body of [
+    'POP', 'DUP', 'NEG', 'BNOT', 'NOT', 'ADD', 'PUSH_NIL\nGET_IDX', 'PUSH_TRUE\nSET_IDX',
+    'NEW_ARR 3', 'CALL on_draw 1', 'SYS ui.hero 1', 'JNZ 0', '.hex 02',
+    'PUSH_NIL\n'.repeat(129), 'loop: PUSH_TRUE\nJMP loop',
+    'PUSH_FALSE\nJZ done\nPUSH_I8 1\ndone: NOP\nRET',
+    'PUSH_FALSE\nJZ next\nPUSH_I8 1\nRET\nnext: DUP',
+  ]) {
+    const result = build('.fn on_draw\n' + body)
+    assert.equal(result.ok, false, body)
+    assert.match(result.errors.join(', '), /стек/, body)
+    assert.equal(result.bytecode, null)
+  }
+  for (const body of [
+    'JMP done\nPOP\ndone: RET', 'RET\nDUP', 'PUSH_TRUE\nJZ done\nPUSH_FALSE\ndone: RET',
+    'PUSH_NIL\n'.repeat(128), 'loop: PUSH_NIL\nJNZ loop\nRET', 'JMP 0',
+  ]) compile('.fn on_draw\n' + body)
+  const corrupt = compile('.fn on_draw\nPUSH_NIL\nRET').bytecode.slice()
+  corrupt[corrupt.length - 2] = OP.DUP
+  assert.match(disassembleKbc(corrupt).errors.join(), /стек/)
 })
 
 test('corrupt KBC1 is reported, including nonzero byte offsets into buffers', () => {
@@ -99,11 +124,55 @@ test('corrupt KBC1 is reported, including nonzero byte offsets into buffers', ()
   assert.equal(disassembleKbc(extended).ok, false)
 })
 
+test('string decoding preserves a leading BOM, rejects invalid UTF-8, and bounds disassembly size', () => {
+  const b = compile('x="\uFEFFПривет"')
+  assert.ok(b.strings.includes('\uFEFFПривет'))
+  assert.equal(build('x="\ud800"').ok, false)
+  const bad = b.bytecode.slice()
+  bad[32 + b.header.strCount * 2 + b.header.funcCount * 8] = 0xff
+  assert.match(disassembleKbc(bad).errors.join(), /UTF-8/)
+  const text = 'λ'.repeat(3000)
+  const { bytecode } = compile('.str s "' + text + '"\n.fn on_draw\n' + 'PUSH_STR s\nPOP\n'.repeat(500))
+  const result = disassembleKbc(bytecode)
+  assert.ok(result.strings.includes(text))
+  assert.ok(result.text.length < 100000)
+})
+
 test('32-bit arithmetic, logical right shift and UTF-8 indexing agree with KBC1', () => {
   const vm = run('a=-2 >> 1\nb=2147483647+1\nc=65537*65537\nd=16777216.0\ne=d+1\n' +
     'f="Ж💡A"[1]\ng=str.len("Ж💡A")\nh=str.sub("Ж💡A",1,2)\ni=tonumber("abc")\nj=tonumber("08")\n' +
     'k=math.sqrt(-1)\nl=ui.theme(8)==ui.theme("accent")')
   assert.deepEqual(vm.globals, [2147483647, -2147483648, 131073, 16777216, 16777216, '💡', 7, '💡A', null, 8, 0, true])
+})
+
+test('preview keeps only reachable arrays and strings, including cyclic references and syscall arguments', () => {
+  const values = (count, value) => Array.from({ length: count }, (_, i) => 'v' + i + '=' + value).join('\n')
+  assert.equal(run(values(16, '{}')).globals.length, 16)
+  assert.throws(() => run(values(17, '{}')), /пул массивов/)
+  assert.equal(run(values(65, '"literal"')).globals.length, 65)
+  assert.equal(run(values(64, 'tostring(7)')).globals.length, 64)
+  assert.throws(() => run(values(65, 'tostring(7)')), /пул строк/)
+  const text = 'tostring("' + 'x'.repeat(95) + '")'
+  assert.equal(run(values(21, text)).globals.length, 21)
+  assert.throws(() => run(values(22, text)), /пул строк/)
+  const vm = run('root={tostring(7)}\nroot[1]=root\na=nil\nfor i=0,499 do a={i,tostring(i)} end\n' +
+    'b=root[1][0]\nc=a[1]\nd=tostring(root)\ne=str.sub(c .. "Ж🚀",3,2)')
+  assert.deepEqual(vm.globals.slice(2), ['7', '499', '[arr:0]', 'Ж🚀'])
+})
+
+test('preview formats float32 and budgets UTF-8 bytes separately from footer and toast overlays', () => {
+  const vm = run('a=tostring(1/3)\nb=tostring(10000.25)\nc=tostring(-5.123456)\n' +
+    'ui.footer("12345678901234🚀")\nui.toast("OK")\n' +
+    'draw\nfor i=0,127 do gfx.pixel(i,0,0) end\nend')
+  assert.deepEqual(vm.globals, ['0.3333', '1e+04', '-5.123'])
+  assert.equal(vm.commands.length, 130)
+  assert.deepEqual(vm.commands.slice(-2), [['ui.footer', '12345678901234🚀'], ['ui.toast', 'OK', 'info']])
+  vm.clock += 1800
+  vm.run('tick')
+  assert.equal(vm.commands.length, 129)
+  const line = 'gfx.text("' + 'Ж'.repeat(47) + 'a",0,0)\n'
+  assert.equal(run('draw\n' + line.repeat(8) + 'end').commands.length, 8)
+  assert.throws(() => run('draw\n' + line.repeat(9) + 'end'), /лимит текста/)
 })
 
 test('pause, step, resume and held Enter preserve state', () => {
@@ -134,7 +203,7 @@ test('countdown restarts immediately and survives the signed millisecond rollove
 })
 
 test('all calls share the board stack and local budgets; a fault stops the frame', () => {
-  const stack = '.fn on_draw\n' + 'PUSH_NIL\n'.repeat(128) + 'CALL helper 0\n.fn helper\nPUSH_TRUE\nRET'
+  const stack = '.fn on_draw\n' + 'PUSH_NIL\n'.repeat(127) + 'CALL helper 0\n.fn helper\nPUSH_TRUE\nPUSH_TRUE\nRET'
   const locals = '.fn on_draw 0 200\nCALL helper 0\n.fn helper 0 57\nRET'
   for (const source of [stack, locals, 'draw\n while true do end\nend', 'draw\nfor i=0,128 do gfx.pixel(i,0,0) end\nend']) {
     const vm = new Preview(compile(source))

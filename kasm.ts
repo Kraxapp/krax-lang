@@ -16,6 +16,12 @@ import {
 import { CodeBuffer, extractHeaderMeta, packKbcBinary, textEncoder } from './packer.ts'
 import type { CompiledFuncInfo, CompileOptions, CompileResult } from './types.ts'
 
+const directiveArgs = new Map<string, [number, number]>([
+  ['.name', [1, 1]], ['.desc', [1, 1]], ['.entry', [1, 1]], ['.global', [1, 1]], ['.globals', [1, 1]],
+  ['.fn', [1, 3]], ['.str', [1, 2]], ['.flags', [1, Infinity]], ['.perm', [1, Infinity]],
+  ['.hex', [1, Infinity]], ['.db', [1, Infinity]],
+])
+
 function splitAsmTokens(line: string): string[] | null {
   const out: string[] = []
   let i = 0
@@ -58,11 +64,11 @@ function splitAsmTokens(line: string): string[] | null {
 }
 
 function parseIntLiteral(raw: string): number | null {
-  if (/^-?0x[0-9a-f]+$/i.test(raw)) {
+  if (/^[+-]?0x[0-9a-f]+$/i.test(raw)) {
     const sign = raw.startsWith('-') ? -1 : 1
-    return sign * parseInt(raw.replace(/^-?0x/i, ''), 16)
+    return sign * parseInt(raw.replace(/^[+-]?0x/i, ''), 16)
   }
-  if (/^-?\d+$/.test(raw)) return parseInt(raw, 10)
+  if (/^[+-]?\d+$/.test(raw)) return parseInt(raw, 10)
   return null
 }
 
@@ -177,6 +183,17 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
     const opUpper = opTok.toUpperCase()
     const opLower = opTok.toLowerCase()
 
+    const arity = directiveArgs.get(opLower)
+    if (arity && (tokens.length - 1 < arity[0] || tokens.length - 1 > arity[1])) {
+      errors.push(`Строка ${lineNo}: неверное число аргументов у ${opTok}`)
+      continue
+    }
+    // Changing an interned title later could also rewrite an earlier literal.
+    if ((opLower === '.name' || opLower === '.desc') && (activeFn || namedStrings.size || strings.length > 2)) {
+      errors.push(`Строка ${lineNo}: укажите ${opTok} перед строками и функциями`)
+      continue
+    }
+
     // Directives
     const rebuildHeaderStrMap = () => {
       strMap.clear()
@@ -209,8 +226,8 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
         if (fTok.toLowerCase() === 'raw_keys' || fTok.toLowerCase() === 'raw') flags |= KBC_FLAG_WANTS_RAW_KEYS
         else {
           const n = parseIntLiteral(fTok)
-          if (n === null) errors.push(`Строка ${lineNo}: некорректный флаг '${fTok}'`)
-          else flags |= n & 0xff
+          if (n === null || n < 0 || n > 255) errors.push(`Строка ${lineNo}: некорректный флаг '${fTok}'`)
+          else flags |= n
         }
       }
       continue
@@ -241,7 +258,11 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
     if (opLower === '.str') {
       if (tokens.length === 2 && tokens[1].startsWith('"')) {
         addStr(tokens[1].slice(1, -1))
-      } else if (tokens.length >= 3 && tokens[2].startsWith('"')) {
+      } else if (tokens.length === 3 && !tokens[1].startsWith('"') && tokens[2].startsWith('"')) {
+        if (namedStrings.has(tokens[1])) {
+          errors.push(`Строка ${lineNo}: строка '${tokens[1]}' уже объявлена`)
+          continue
+        }
         const idx = addStr(tokens[2].slice(1, -1))
         namedStrings.set(tokens[1], idx)
       } else {
@@ -251,6 +272,7 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
     }
     if (opLower === '.entry') {
       if (!tokens[1]) errors.push(`Строка ${lineNo}: .entry ожидает имя функции`)
+      else if (entryOverride) errors.push(`Строка ${lineNo}: повторная директива .entry`)
       else entryOverride = tokens[1]
       continue
     }
@@ -336,6 +358,11 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
       continue
     }
 
+    const maxArgs = def.operand === 'none' ? 0 : def.operand === 'call' || def.operand === 'sys' ? 2 : 1
+    if (tokens.length - 1 > maxArgs) {
+      errors.push(`Строка ${lineNo}: лишний операнд у ${def.mnemonic}`)
+      continue
+    }
     switch (def.operand) {
       case 'none':
         code.u8(def.code)

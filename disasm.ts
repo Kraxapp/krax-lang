@@ -103,7 +103,12 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
       break
     }
     poolCursor = end + 1
-    strings.push(textDecoder.decode(poolSlice.subarray(off, end)))
+    try {
+      strings.push(textDecoder.decode(poolSlice.subarray(off, end)))
+    } catch {
+      errors.push(`Строка ${i} содержит некорректный UTF-8`)
+      break
+    }
   }
   if (poolCursor !== poolSlice.byteLength) errors.push('Неверный размер пула строк')
 
@@ -137,6 +142,10 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
   const codeDv = new DataView(code.buffer, code.byteOffset, code.byteLength)
   const funcByEntry = new Map<number, CompiledFuncInfo>(functions.map((f) => [f.entryPc, f]))
 
+  // A repeated PUSH_STR must not expand a small binary to megabytes of
+  // duplicate literal text. Full values remain available in strings[].
+  const quoted = new Map<number, string>()
+  const label = (s: string) => s.length <= 96 ? s : Array.from(s.slice(0, 96)).slice(0, 48).join('') + '…'
   const instructions: DisassembledInstruction[] = []
   const sum = crc32(bytes)
   const checksum = sum.toString(16).padStart(8, '0')
@@ -205,14 +214,15 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
       }
       case 'f32': {
         const v = codeDv.getFloat32(pc + 1, true)
-        operands = Number.isInteger(v) ? `${v}.0` : String(Number(v.toPrecision(6)))
+        operands = Object.is(v, -0) ? '-0.0' : Number.isInteger(v) && Math.abs(v) < 1e21 ? `${v}.0` : String(v)
         break
       }
       case 'u16': {
         const v = codeDv.getUint16(pc + 1, true)
         operands = String(v)
         if (def.code === OP.PUSH_STR && strings[v] !== undefined) {
-          comment = JSON.stringify(strings[v])
+          if (!quoted.has(v)) quoted.set(v, JSON.stringify(label(strings[v])))
+          comment = quoted.get(v)!
         }
         break
       }
@@ -227,7 +237,7 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
         const fnIdx = codeDv.getUint16(pc + 1, true)
         const argc = codeDv.getUint8(pc + 3)
         const targetFn = functions[fnIdx]
-        operands = `${targetFn ? targetFn.name : fnIdx} ${argc}`
+        operands = `${targetFn ? label(targetFn.name) : fnIdx} ${argc}`
         comment = targetFn ? `fn#${fnIdx}` : null
         break
       }

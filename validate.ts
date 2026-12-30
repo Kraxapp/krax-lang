@@ -1,5 +1,5 @@
 import {
-  KBC_ABSENT_FN, MAX_KBC_FUNCS, MAX_KBC_GLOBALS, OP, OPCODE_BY_CODE, SYSCALL_BY_ID,
+  KBC_ABSENT_FN, MAX_KBC_FUNCS, MAX_KBC_GLOBALS, MAX_KBC_STACK, VM_LIMITS, OP, OPCODE_BY_CODE, SYSCALL_BY_ID,
 } from './isa.ts'
 import type { CompiledFuncInfo } from './types.ts'
 
@@ -10,6 +10,41 @@ interface CodeLayout {
   strCount: number
   permMask: number
   hooks: number[]
+}
+
+// The format has already been checked. Follow reachable branch edges once,
+// without recursion. Each instruction in a function must have an unambiguous
+// input height. An empty RET returns nil and does not require an operand.
+function validateStack(code: Uint8Array, data: DataView, fn: CompiledFuncInfo): string | null {
+  const end = fn.entryPc + fn.codeLen
+  const heights = new Uint8Array(fn.codeLen).fill(255)
+  const pending = [fn.entryPc, 0]
+  while (pending.length) {
+    let depth = pending.pop()!
+    let pc = pending.pop()!
+    while (pc < end) {
+      const op = code[pc]
+      if (op === OP.HALT || op === OP.RET) break
+      const off = pc - fn.entryPc
+      const def = OPCODE_BY_CODE.get(op)!
+      const error = (text: string) => `${fn.name} +${off} (${def.mnemonic}): ${text}`
+      if (heights[off] !== 255) {
+        if (heights[off] !== depth) return error(`разная глубина стека на входе (${heights[off]} и ${depth})`)
+        break
+      }
+      heights[off] = depth
+      const count = def.inputs === 'n' ? code[pc + 1] : def.inputs === 'argc' ? code[pc + 3] : def.inputs
+      if (count > depth) return error(`нужно значений в стеке: ${count}, доступно: ${depth}`)
+      depth += def.outputs - count
+      if (depth > MAX_KBC_STACK) return error(`переполнение стека (лимит ${MAX_KBC_STACK})`)
+      pc += def.bytes
+      if (def.operand === 'rel16') {
+        if (op !== OP.JMP) pending.push(pc, depth)
+        pc += data.getInt16(pc - 2, true)
+      }
+    }
+  }
+  return null
 }
 
 // Check the final instruction stream, including raw .hex/.db bytes. A jump to
@@ -59,7 +94,7 @@ export function validateCode(layout: CodeLayout): string | null {
           if (operand >= strCount) return error('неверный индекс строки')
           break
         case OP.NEW_ARR:
-          if (operand > 32) return error('массив больше 32 элементов')
+          if (operand > VM_LIMITS.arrayLength) return error(`массив больше ${VM_LIMITS.arrayLength} элементов`)
           break
         case OP.JMP:
         case OP.JZ:
@@ -71,7 +106,7 @@ export function validateCode(layout: CodeLayout): string | null {
         }
         case OP.CALL:
           if (!functions[operand]) return error('неизвестная функция в CALL')
-          if (code[pc + 3] > 128) return error('слишком много аргументов для стека VM')
+          if (code[pc + 3] > MAX_KBC_STACK) return error('слишком много аргументов для стека VM')
           break
         case OP.SYS: {
           const sys = SYSCALL_BY_ID.get(operand)
@@ -88,6 +123,8 @@ export function validateCode(layout: CodeLayout): string | null {
     if (targets.some(target => target !== end && !starts[target])) {
       return `Функция '${fn.name}': переход в середину инструкции`
     }
+    const stackError = validateStack(code, data, fn)
+    if (stackError) return stackError
   }
   return cursor === code.length ? null : 'Есть байты за пределами последней функции'
 }

@@ -12,6 +12,7 @@ import {
   MAX_KBC_BYTES,
   MAX_KBC_FUNCS,
   MAX_KBC_GLOBALS,
+  VM_LIMITS,
   OPCODE_TABLE,
   SYSCALL_TABLE,
 } from '../isa.ts'
@@ -60,6 +61,9 @@ lines.push(
 lines.push(`constexpr uint8_t  kKbcVersion     = ${KBC_VERSION};`)
 lines.push(`constexpr size_t   kKbcMaxFileSize = ${MAX_KBC_BYTES};`)
 lines.push(`constexpr size_t   kKbcMaxGlobals  = ${MAX_KBC_GLOBALS};`)
+for (const [name, value] of Object.entries(VM_LIMITS)) {
+  lines.push(`constexpr size_t   kKbcMax${name[0].toUpperCase() + name.slice(1)} = ${value};`)
+}
 lines.push(`constexpr size_t   kKbcMaxFuncs    = ${MAX_KBC_FUNCS};`)
 lines.push(`constexpr uint16_t kKbcInvalidFunc = ${hexU16(KBC_ABSENT_FN)}u;`)
 lines.push('')
@@ -114,6 +118,16 @@ lines.push(`inline constexpr uint8_t kOpcodeSizes[] = { ${OPCODE_TABLE.map(op =>
 lines.push('constexpr uint8_t opcodeSize(uint8_t opcode) {')
 lines.push('    return opcode < sizeof(kOpcodeSizes) ? kOpcodeSizes[opcode] : 0;')
 lines.push('}')
+lines.push('')
+lines.push('// A negative input count selects a byte in the instruction (-1 = array size, -3 = argc).')
+lines.push('struct KbcStackEffect { int8_t inputs; uint8_t outputs; };')
+lines.push('inline constexpr KbcStackEffect kKbcStackEffects[] = {')
+for (const { mnemonic, inputs, outputs } of OPCODE_TABLE) {
+  const count = inputs === 'n' ? -1 : inputs === 'argc' ? -3 : inputs
+  lines.push(`    {${count}, ${outputs}}, // ${mnemonic}`)
+}
+lines.push('};')
+lines.push('static_assert(sizeof(kKbcStackEffects) / sizeof(KbcStackEffect) == sizeof(kOpcodeSizes));')
 lines.push('')
 lines.push('namespace KbcSys {')
 let currentNs = ''
