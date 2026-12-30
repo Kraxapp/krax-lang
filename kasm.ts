@@ -16,7 +16,7 @@ import {
 import { CodeBuffer, extractHeaderMeta, packKbcBinary, textEncoder } from './packer.ts'
 import type { CompiledFuncInfo, CompileOptions, CompileResult } from './types.ts'
 
-function splitAsmTokens(line: string): string[] {
+function splitAsmTokens(line: string): string[] | null {
   const out: string[] = []
   let i = 0
   const n = line.length
@@ -42,7 +42,8 @@ function splitAsmTokens(line: string): string[] {
           s += line[i++]
         }
       }
-      if (i < n && line[i] === '"') i++
+      if (i >= n) return null
+      i++
       out.push(`"${s}"`)
       continue
     }
@@ -68,9 +69,9 @@ function parseIntLiteral(raw: string): number | null {
 function parseKasmPermToken(raw: string): number | null {
   const clean = raw.toLowerCase()
   const hex = parseIntLiteral(clean)
-  if (hex !== null) return hex & 0xffff
+  if (hex !== null) return hex >= 0 && hex <= 0xffff ? hex : null
   const stripped = clean.replace(/^hw\./, '').replace(/^radio\./, '')
-  if (stripped in KBC_PERM_BITS) {
+  if (Object.hasOwn(KBC_PERM_BITS, stripped)) {
     return KBC_PERM_BITS[stripped as keyof typeof KBC_PERM_BITS]
   }
   return null
@@ -118,6 +119,9 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
   const code = new CodeBuffer()
   const funcs: PendingFunc[] = []
   const funcMap = new Map<string, PendingFunc>()
+  const calls: { name: string; pos: number; line: number }[] = []
+  const labels = new Set<string>()
+  const debugLines: { pc: number; line: number }[] = []
   let activeFn: PendingFunc | null = null
   let entryOverride: string | null = null
 
@@ -137,6 +141,10 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
     if (/^@mode\b/i.test(raw)) continue
 
     let tokens = splitAsmTokens(raw)
+    if (!tokens) {
+      errors.push(`Строка ${lineNo}: незакрытая строка`)
+      continue
+    }
     if (tokens.length === 0) continue
 
     // Support leading label(s): `loop: PUSH_I8 1`
@@ -157,7 +165,10 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
         funcMap.set(fn.name, fn)
         activeFn = fn
       }
-      code.defineLabel(label)
+      const key = `${activeFn.index}:${label}`
+      if (labels.has(key)) errors.push(`Строка ${lineNo}: повторная метка '${label}'`)
+      labels.add(key)
+      code.defineLabel(key)
       tokens = tokens.slice(1)
     }
     if (tokens.length === 0) continue
@@ -293,6 +304,7 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
       activeFn = fn
     }
 
+    debugLines.push({ pc: code.pc, line: lineNo })
     if (opLower === '.hex' || opLower === '.db') {
       for (const item of tokens.slice(1)) {
         if (opLower === '.db' && item.startsWith('"')) {
@@ -367,7 +379,7 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
 
       case 'f32': {
         const val = Number(tokens[1])
-        if (!tokens[1] || Number.isNaN(val)) {
+        if (!tokens[1] || !Number.isFinite(Math.fround(val))) {
           errors.push(`Строка ${lineNo}: ${def.mnemonic} ожидает число с плавающей точкой`)
         } else {
           code.u8(def.code)
@@ -419,10 +431,14 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
         }
         const rel = parseIntLiteral(target)
         if (rel !== null) {
+          if (rel < -32768 || rel > 32767) {
+            errors.push(`Строка ${lineNo}: смещение перехода вне диапазона i16`)
+            break
+          }
           code.u8(def.code)
           code.i16(rel)
         } else {
-          code.emitJump(def.code, target)
+          code.emitJump(def.code, `${activeFn.index}:${target}`)
         }
         break
       }
@@ -434,16 +450,13 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
           errors.push(`Строка ${lineNo}: CALL ожидает <funcIdx|name> <argc>`)
           break
         }
-        let fnIdx = parseIntLiteral(fnArg)
-        if (fnIdx === null) {
-          const found = funcMap.get(fnArg)
-          if (found) fnIdx = found.index
-        }
-        if (fnIdx === null || fnIdx < 0 || fnIdx >= MAX_KBC_FUNCS) {
+        const fnIdx = parseIntLiteral(fnArg)
+        if (fnIdx !== null && (fnIdx < 0 || fnIdx >= MAX_KBC_FUNCS)) {
           errors.push(`Строка ${lineNo}: неизвестная функция '${fnArg}' в CALL`)
         } else {
           code.u8(def.code)
-          code.u16(fnIdx)
+          if (fnIdx === null) calls.push({ name: fnArg, pos: code.pc, line: lineNo })
+          code.u16(fnIdx ?? 0)
           code.u8(argc)
         }
         break
@@ -482,6 +495,11 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
   }
 
   finishActiveFn()
+  for (const call of calls) {
+    const fn = funcMap.get(call.name)
+    if (!fn) errors.push(`Строка ${call.line}: неизвестная функция '${call.name}' в CALL`)
+    else code.bytes[call.pos] = fn.index // KBC1 has at most 64 functions
+  }
   if (funcs.length === 0) {
     errors.push('KraxASM файл пуст или не содержит инструкций')
   }
@@ -557,5 +575,6 @@ export function compileKasmToKbc(source: string, opts: CompileOptions = {}): Com
     header: packed.header,
     strings,
     functions: compiledFuncs,
+    debug: { lines: debugLines, locals: [], globals: Object.fromEntries(globalMap) },
   }
 }

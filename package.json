@@ -4,6 +4,7 @@
   "description": "KraxLua, KraxASM, and KBC1 bytecode compiler, disassembler, preview VM, and C++ header generator for KraxFW / Cardputer-Adv",
   "type": "module",
   "scripts": {
+    "test": "node --experimental-strip-types --test compiler.test.mjs",
     "kbc:gen": "node --experimental-strip-types scripts/gen-kbc-format.mjs"
   }
 }

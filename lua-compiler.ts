@@ -28,12 +28,18 @@ interface LoopContext {
   breakLabel: string
 }
 
+interface Scope {
+  slots: Map<string, number>
+  base: number
+  firstSymbol: number
+}
+
 export class LuaCompiler {
   private readonly code = new CodeBuffer()
   private readonly strings: string[] = []
   private readonly strIndexMap = new Map<string, number>()
-  readonly locals:{name:string;slot:number;start:number;end:number}[]=[]
-  readonly lines: {pc:number;line:number}[] = []
+  readonly locals: { name: string; slot: number; start: number; end: number }[] = []
+  readonly lines: { pc: number; line: number }[] = []
   readonly globals = new Map<string, number>()
   private readonly funcs = new Map<string, LuaFuncMeta>()
   private readonly orderedFuncs: LuaFuncMeta[] = []
@@ -49,14 +55,16 @@ export class LuaCompiler {
 
   // Per-function compilation state
   private currentFunc: LuaFuncMeta | null = null
-  private scopeStack: Array<Map<string, number>> = []
+  private scopeStack: Scope[] = []
   private nextLocalSlot = 0
   private maxLocals = 0
   private loopStack: LoopContext[] = []
 
   constructor(title: string, description: string, declaredPerms?: readonly string[]) {
-    this.addString(title)
-    this.addString(description)
+    // Both positions are part of the KBC1 ABI, even for identical strings.
+    this.strings.push(title, description)
+    this.strIndexMap.set(description, 1)
+    this.strIndexMap.set(title, 0)
     if (declaredPerms) {
       this.permMask |= addonPermissionsToMask(declaredPerms)
     }
@@ -85,7 +93,7 @@ export class LuaCompiler {
 
   private lookupLocal(name: string): number | null {
     for (let i = this.scopeStack.length - 1; i >= 0; i--) {
-      const slot = this.scopeStack[i].get(name)
+      const slot = this.scopeStack[i].slots.get(name)
       if (slot !== undefined) return slot
     }
     return null
@@ -94,30 +102,31 @@ export class LuaCompiler {
   private allocLocal(name: string): number {
     const slot = this.nextLocalSlot++
     if (this.nextLocalSlot > this.maxLocals) this.maxLocals = this.nextLocalSlot
-    if (slot > 255) {
-      this.errors.push(`ÐŸÑ€ÐµÐ²Ñ‹ÑˆÐµÐ½ Ð»Ð¸Ð¼Ð¸Ñ‚ Ð»Ð¾ÐºÐ°Ð»ÑŒÐ½Ñ‹Ñ… Ð¿ÐµÑ€ÐµÐ¼ÐµÐ½Ð½Ñ‹Ñ… Ñ„ÑƒÐ½ÐºÑ†Ð¸Ð¸ (255)`)
-      return 255
-    }
-    this.scopeStack[this.scopeStack.length - 1].set(name, slot)
-    this.locals.push({name,slot,start:this.code.pc,end:-1})
+    // The local count is checked before packing. Slot 255 requires 256 locals.
+    const scope = this.scopeStack[this.scopeStack.length - 1]
+    scope.slots.set(name, slot)
+    this.locals.push({ name, slot, start: this.code.pc, end: -1 })
     return slot
   }
 
   private pushScope() {
-    this.scopeStack.push(new Map())
+    this.scopeStack.push({ slots: new Map(), base: this.nextLocalSlot, firstSymbol: this.locals.length })
   }
 
   private popScope() {
-    const popped = this.scopeStack.pop()
-    if(popped){
-      for(const entry of this.locals){
-        if(entry.end===-1 && popped.get(entry.name)===entry.slot)entry.end=this.code.pc
-      }
-      this.nextLocalSlot -= popped.size
+    const scope = this.scopeStack.pop()!
+    for (let i = scope.firstSymbol; i < this.locals.length; i++) {
+      if (this.locals[i].end < 0) this.locals[i].end = this.code.pc
     }
+    this.nextLocalSlot = scope.base
   }
 
   private emitNum(v: number, isFloat: boolean) {
+    if (!Number.isFinite(Math.fround(v))) {
+      this.errors.push(`Строка ${this.lines.at(-1)?.line ?? 1}: число выходит за пределы float32`)
+      this.code.u8(OP.PUSH_NIL)
+      return
+    }
     if (!isFloat && Number.isInteger(v)) {
       if (v >= -128 && v <= 127) {
         this.code.u8(OP.PUSH_I8)
@@ -167,7 +176,7 @@ export class LuaCompiler {
     for (const st of program) {
       if (st.kind === 'fn_decl') {
         if (this.funcs.has(st.name)) {
-          this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${st.line}: Ð¿Ð¾Ð²Ñ‚Ð¾Ñ€Ð½Ð¾Ðµ Ð¾Ð±ÑŠÑÐ²Ð»ÐµÐ½Ð¸Ðµ Ñ„ÑƒÐ½ÐºÑ†Ð¸Ð¸ '${st.name}', Ð¿ÐµÑ€Ð²Ð¾Ðµ Ð½Ð° ÑÑ‚Ñ€Ð¾ÐºÐµ ${this.funcs.get(st.name)?.line}`)
+          this.errors.push(`Строка ${st.line}: повторное объявление функции '${st.name}', первое на строке ${this.funcs.get(st.name)?.line}`)
           continue
         }
         const hookRole = this.hookRoleFor(st.name)
@@ -187,7 +196,7 @@ export class LuaCompiler {
         // Reserve module-level globals early so hooks see them regardless of statement order
         if (st.kind === 'local') {
           for (const n of st.names) this.allocGlobal(n)
-          if (st.values.length > 0) topStmts.push(st)
+          topStmts.push(st)
         } else if (st.kind === 'assign') {
           for (const t of st.targets) {
             if (t.kind === 'var') this.allocGlobal(t.name)
@@ -201,6 +210,7 @@ export class LuaCompiler {
 
     let initMeta: LuaFuncMeta | null = null
     if (topStmts.length > 0 || this.orderedFuncs.length === 0) {
+      if (this.funcs.has('__init')) this.errors.push("Имя '__init' занято инициализацией модуля")
       initMeta = {
         index: this.orderedFuncs.length,
         name: '__init',
@@ -230,7 +240,7 @@ export class LuaCompiler {
       const argCount = fn.isHook ? 0 : fn.params.length
       const localCount = Math.max(argCount, this.maxLocals)
       if (localCount > 255) {
-        this.errors.push(`Ð¤ÑƒÐ½ÐºÑ†Ð¸Ñ '${fn.name}': ÑÐ»Ð¸ÑˆÐºÐ¾Ð¼ Ð¼Ð½Ð¾Ð³Ð¾ Ð»Ð¾ÐºÐ°Ð»ÑŒÐ½Ñ‹Ñ… ÑÐ»Ð¾Ñ‚Ð¾Ð² (${localCount} > 255)`)
+        this.errors.push(`Функция '${fn.name}': слишком много локальных слотов (${localCount} > 255)`)
       }
       compiledFuncs.push({
         index: fn.index,
@@ -258,7 +268,7 @@ export class LuaCompiler {
       fnTick === KBC_ABSENT_FN &&
       fnAction === KBC_ABSENT_FN
     ) {
-      this.warnings.push('ÐÐµ Ð½Ð°Ð¹Ð´ÐµÐ½Ñ‹ Ñ…ÑƒÐºÐ¸ Ð¶Ð¸Ð·Ð½ÐµÐ½Ð½Ð¾Ð³Ð¾ Ñ†Ð¸ÐºÐ»Ð° (on_mount / on_draw / on_tick / on_action)')
+      this.warnings.push('Не найдены хуки жизненного цикла (on_mount / on_draw / on_tick / on_action)')
     }
 
     return {
@@ -335,30 +345,26 @@ export class LuaCompiler {
     return null
   }
 
+  private compileValues(values: LuaExpr[], count: number) {
+    // Evaluate even discarded expressions for their side effects, before any store.
+    for (let i = 0; i < values.length; i++) {
+      this.compileExpr(values[i])
+      if (i >= count) this.code.u8(OP.POP)
+    }
+    for (let i = values.length; i < count; i++) this.code.u8(OP.PUSH_NIL)
+  }
+
   private compileStmt(st: LuaStmt, isTopLevelInit: boolean) {
-    this.lines.push({pc:this.code.pc,line:st.line})
+    this.lines.push({ pc: this.code.pc, line: st.line })
     switch (st.kind) {
       case 'local': {
-        if (isTopLevelInit) {
-          for (let i = 0; i < st.names.length; i++) {
-            const slot = this.allocGlobal(st.names[i])
-            if (i < st.values.length) {
-              this.compileExpr(st.values[i])
-            } else {
-              this.code.u8(OP.PUSH_NIL)
-            }
+        this.compileValues(st.values, st.names.length)
+        const slots = st.names.map((name) => isTopLevelInit ? this.allocGlobal(name) : this.allocLocal(name))
+        for (let i = slots.length - 1; i >= 0; i--) {
+          if (isTopLevelInit) {
             this.code.u8(OP.STORE_G)
-            this.code.u16(slot)
-          }
-        } else {
-          // Evaluate RHS first so `local x = x + 1` reads outer x cleanly
-          const slots: number[] = []
-          for (let i = 0; i < st.names.length; i++) {
-            if (i < st.values.length) this.compileExpr(st.values[i])
-            else this.code.u8(OP.PUSH_NIL)
-          }
-          for (const name of st.names) slots.push(this.allocLocal(name))
-          for (let i = st.names.length - 1; i >= 0; i--) {
+            this.code.u16(slots[i])
+          } else {
             this.code.u8(OP.STORE_L)
             this.code.u8(slots[i])
           }
@@ -371,16 +377,12 @@ export class LuaCompiler {
           const target = st.targets[0]
           this.compileExpr(target.target)
           this.compileExpr(target.index)
-          if (st.values.length > 0) this.compileExpr(st.values[0])
-          else this.code.u8(OP.PUSH_NIL)
+          this.compileValues(st.values, 1)
           this.code.u8(OP.SET_IDX)
           return
         }
         // Multi-assign: evaluate all RHS values, then store right-to-left
-        for (let i = 0; i < st.targets.length; i++) {
-          if (i < st.values.length) this.compileExpr(st.values[i])
-          else this.code.u8(OP.PUSH_NIL)
-        }
+        this.compileValues(st.values, st.targets.length)
         for (let i = st.targets.length - 1; i >= 0; i--) {
           const target = st.targets[i]
           if (target.kind === 'var') {
@@ -398,15 +400,15 @@ export class LuaCompiler {
                 this.code.u8(OP.STORE_G)
                 this.code.u16(newSlot)
               } else {
-                this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${st.line}: Ð½ÐµÐ¸Ð·Ð²ÐµÑÑ‚Ð½Ð°Ñ Ð¿ÐµÑ€ÐµÐ¼ÐµÐ½Ð½Ð°Ñ '${target.name}' (Ð¾Ð±ÑŠÑÐ²Ð¸Ñ‚Ðµ 'local ${target.name}' Ð½Ð°Ð²ÐµÑ€Ñ…Ñƒ Ñ„Ð°Ð¹Ð»Ð° Ð¸Ð»Ð¸ Ð²Ð½ÑƒÑ‚Ñ€Ð¸ Ñ„ÑƒÐ½ÐºÑ†Ð¸Ð¸)`)
+                this.errors.push(`Строка ${st.line}: неизвестная переменная '${target.name}' (объявите 'local ${target.name}' наверху файла или внутри функции)`)
                 this.code.u8(OP.POP)
               }
             }
           } else if (target.kind === 'index') {
-            this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${st.line}: Ð¿Ñ€Ð¸ÑÐ²Ð°Ð¸Ð²Ð°Ð½Ð¸Ðµ ÑÐ»ÐµÐ¼ÐµÐ½Ñ‚Ñƒ Ð¼Ð°ÑÑÐ¸Ð²Ð° Ð¸ÑÐ¿Ð¾Ð»ÑŒÐ·ÑƒÐ¹Ñ‚Ðµ Ð² Ð¾Ñ‚Ð´ÐµÐ»ÑŒÐ½Ð¾Ð¼ Ð¾Ð¿ÐµÑ€Ð°Ñ‚Ð¾Ñ€Ðµ 'arr[i] = val'`)
+            this.errors.push(`Строка ${st.line}: присваивание элементу массива используйте в отдельном операторе 'arr[i] = val'`)
             this.code.u8(OP.POP)
           } else {
-            this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${st.line}: Ð¿Ñ€Ð¸ÑÐ²Ð°Ð¸Ð²Ð°Ð½Ð¸Ðµ Ð¿Ð¾Ð»ÑÐ¼ Ñ‡ÐµÑ€ÐµÐ· '.' Ð½Ðµ Ð¿Ð¾Ð´Ð´ÐµÑ€Ð¶Ð¸Ð²Ð°ÐµÑ‚ÑÑ Ð² KraxVM v1`)
+            this.errors.push(`Строка ${st.line}: присваивание полям через '.' не поддерживается в KraxVM v1`)
             this.code.u8(OP.POP)
           }
         }
@@ -474,18 +476,9 @@ export class LuaCompiler {
       }
 
       case 'for_num': {
-        this.pushScope()
-        const varSlot = this.allocLocal(st.varName)
-        const stopSlot = this.allocLocal(`__for_stop_${this.labelCounter}`)
-        const stepSlot = this.allocLocal(`__for_step_${this.labelCounter}`)
-
+        // All three expressions see the outer scope. Hidden slots cannot shadow user identifiers.
         this.compileExpr(st.start)
-        this.code.u8(OP.STORE_L)
-        this.code.u8(varSlot)
-
         this.compileExpr(st.stop)
-        this.code.u8(OP.STORE_L)
-        this.code.u8(stopSlot)
 
         let constStep: number | null = null
         if (!st.step) {
@@ -498,12 +491,26 @@ export class LuaCompiler {
           }
           this.compileExpr(st.step)
         }
+        if (constStep === 0) this.errors.push(`Строка ${st.line}: шаг цикла for не может быть нулём`)
+        this.pushScope()
+        const varSlot = this.allocLocal(st.varName)
+        const stopSlot = this.allocLocal('(for limit)')
+        const stepSlot = this.allocLocal('(for step)')
         this.code.u8(OP.STORE_L)
         this.code.u8(stepSlot)
+        this.code.u8(OP.STORE_L)
+        this.code.u8(stopSlot)
+        this.code.u8(OP.STORE_L)
+        this.code.u8(varSlot)
 
         const loopHead = this.freshLabel('for_head')
         const loopBody = this.freshLabel('for_body')
         const loopEnd = this.freshLabel('for_end')
+        if (constStep === null) {
+          this.code.u8(OP.LOAD_L)
+          this.code.u8(stepSlot)
+          this.code.emitJump(OP.JZ, loopEnd)
+        }
         this.code.defineLabel(loopHead)
 
         if (constStep !== null) {
@@ -566,7 +573,7 @@ export class LuaCompiler {
       case 'break': {
         const topLoop = this.loopStack[this.loopStack.length - 1]
         if (!topLoop) {
-          this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${st.line}: 'break' Ð²Ð½Ðµ Ñ†Ð¸ÐºÐ»Ð°`)
+          this.errors.push(`Строка ${st.line}: 'break' вне цикла`)
           return
         }
         this.code.emitJump(OP.JMP, topLoop.breakLabel)
@@ -574,14 +581,14 @@ export class LuaCompiler {
       }
 
       case 'return': {
-        if (st.values.length > 0) this.compileExpr(st.values[0])
-        else this.code.u8(OP.PUSH_NIL)
+        if (st.values.length > 1) this.errors.push(`Строка ${st.line}: KraxVM поддерживает одно возвращаемое значение`)
+        this.compileValues(st.values, 1)
         this.code.u8(OP.RET)
         return
       }
 
       case 'fn_decl': {
-        this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${st.line}: Ð²Ð»Ð¾Ð¶ÐµÐ½Ð½Ñ‹Ðµ Ð¾Ð±ÑŠÑÐ²Ð»ÐµÐ½Ð¸Ñ Ñ„ÑƒÐ½ÐºÑ†Ð¸Ð¹ Ð½Ðµ Ð¿Ð¾Ð´Ð´ÐµÑ€Ð¶Ð¸Ð²Ð°ÑŽÑ‚ÑÑ Ð² KraxVM v1; Ð¾Ð±ÑŠÑÐ²Ð¸Ñ‚Ðµ '${st.name}' Ð½Ð° Ð²ÐµÑ€Ñ…Ð½ÐµÐ¼ ÑƒÑ€Ð¾Ð²Ð½Ðµ`)
+        this.errors.push(`Строка ${st.line}: вложенные объявления функций не поддерживаются в KraxVM v1; объявите '${st.name}' на верхнем уровне`)
         return
       }
     }
@@ -614,12 +621,12 @@ export class LuaCompiler {
     if (BANNED_GLOBALS.has(root)) {
       const label = parts.length > 1 ? `${root}.*` : root
       this.bannedHits.add(label)
-      this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${line}: Ð·Ð°Ð¿Ñ€ÐµÑ‰Ñ‘Ð½Ð½Ñ‹Ð¹ Ð³Ð»Ð¾Ð±Ð°Ð»ÑŒÐ½Ñ‹Ð¹ Ð²Ñ‹Ð·Ð¾Ð² '${label}' Ð² Ð¿ÐµÑÐ¾Ñ‡Ð½Ð¸Ñ†Ðµ KraxVM`)
+      this.errors.push(`Строка ${line}: запрещённый глобальный вызов '${label}' в песочнице KraxVM`)
       return true
     }
     if (parts.join('.') === 'string.dump') {
       this.bannedHits.add('string.dump')
-      this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${line}: Ð·Ð°Ð¿Ñ€ÐµÑ‰Ñ‘Ð½Ð½Ñ‹Ð¹ Ð²Ñ‹Ð·Ð¾Ð² 'string.dump' Ð² Ð¿ÐµÑÐ¾Ñ‡Ð½Ð¸Ñ†Ðµ KraxVM`)
+      this.errors.push(`Строка ${line}: запрещённый вызов 'string.dump' в песочнице KraxVM`)
       return true
     }
     return false
@@ -648,7 +655,7 @@ export class LuaCompiler {
 
       case 'array': {
         if (expr.items.length > 32) {
-          this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ñ€Ð°Ð·Ð¼ÐµÑ€ Ð»Ð¸Ñ‚ÐµÑ€Ð°Ð»Ð° Ð¼Ð°ÑÑÐ¸Ð²Ð° Ð¿Ñ€ÐµÐ²Ñ‹ÑˆÐ°ÐµÑ‚ 32`)
+          this.errors.push(`Строка ${expr.line}: размер литерала массива превышает 32`)
         }
         for (const item of expr.items) this.compileExpr(item)
         this.code.u8(OP.NEW_ARR)
@@ -657,7 +664,7 @@ export class LuaCompiler {
       }
 
       case 'table': {
-        this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: ÑÐ»Ð¾Ð²Ð°Ñ€Ð¸ ÑÐ¾ ÑÑ‚Ñ€Ð¾ÐºÐ¾Ð²Ñ‹Ð¼Ð¸ ÐºÐ»ÑŽÑ‡Ð°Ð¼Ð¸ Ð¿Ð¾Ð´Ð´ÐµÑ€Ð¶Ð¸Ð²Ð°ÑŽÑ‚ÑÑ Ñ‚Ð¾Ð»ÑŒÐºÐ¾ Ð² ui.hero({...}) Ð¸ ui.card({...}); Ð¸ÑÐ¿Ð¾Ð»ÑŒÐ·ÑƒÐ¹Ñ‚Ðµ Ð¼Ð°ÑÑÐ¸Ð²Ñ‹ { ... }`)
+        this.errors.push(`Строка ${expr.line}: словари со строковыми ключами поддерживаются только в ui.hero({...}) и ui.card({...}); используйте массивы { ... }`)
         this.code.u8(OP.PUSH_NIL)
         return
       }
@@ -665,7 +672,7 @@ export class LuaCompiler {
       case 'var': {
         if (BANNED_GLOBALS.has(expr.name)) {
           this.bannedHits.add(expr.name)
-          this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ð·Ð°Ð¿Ñ€ÐµÑ‰Ñ‘Ð½Ð½Ñ‹Ð¹ Ð³Ð»Ð¾Ð±Ð°Ð»ÑŒÐ½Ñ‹Ð¹ ÑÐ¸Ð¼Ð²Ð¾Ð» '${expr.name}'`)
+          this.errors.push(`Строка ${expr.line}: запрещённый глобальный символ '${expr.name}'`)
           this.code.u8(OP.PUSH_NIL)
           return
         }
@@ -692,7 +699,7 @@ export class LuaCompiler {
           this.code.u8(OP.PUSH_NIL)
           return
         }
-        this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ð½ÐµÐ¸Ð·Ð²ÐµÑÑ‚Ð½Ð°Ñ Ð¿ÐµÑ€ÐµÐ¼ÐµÐ½Ð½Ð°Ñ '${expr.name}'`)
+        this.errors.push(`Строка ${expr.line}: неизвестная переменная '${expr.name}'`)
         this.code.u8(OP.PUSH_NIL)
         return
       }
@@ -743,7 +750,7 @@ export class LuaCompiler {
             }
           }
         }
-        this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ð¾Ð±Ñ€Ð°Ñ‰ÐµÐ½Ð¸Ðµ Ðº ÑÐ²Ð¾Ð¹ÑÑ‚Ð²Ñƒ '${chain ? chain.join('.') : expr.field}' Ð½Ðµ Ð¿Ð¾Ð´Ð´ÐµÑ€Ð¶Ð¸Ð²Ð°ÐµÑ‚ÑÑ (Ð¸ÑÐ¿Ð¾Ð»ÑŒÐ·ÑƒÐ¹Ñ‚Ðµ Ð¼Ð°ÑÑÐ¸Ð²Ñ‹ Ð¸Ð»Ð¸ Ð²Ñ‹Ð·Ð¾Ð²Ñ‹ SDK)`)
+        this.errors.push(`Строка ${expr.line}: обращение к свойству '${chain ? chain.join('.') : expr.field}' не поддерживается (используйте массивы или вызовы SDK)`)
         this.code.u8(OP.PUSH_NIL)
         return
       }
@@ -810,7 +817,7 @@ export class LuaCompiler {
         }
         const opcode = opMap[expr.op]
         if (opcode === undefined) {
-          this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ð½ÐµÐ¿Ð¾Ð´Ð´ÐµÑ€Ð¶Ð¸Ð²Ð°ÐµÐ¼Ñ‹Ð¹ Ð¾Ð¿ÐµÑ€Ð°Ñ‚Ð¾Ñ€ '${expr.op}'`)
+          this.errors.push(`Строка ${expr.line}: неподдерживаемый оператор '${expr.op}'`)
           return
         }
         this.code.u8(opcode)
@@ -832,7 +839,7 @@ export class LuaCompiler {
   private compileCall(expr: Extract<LuaExpr, { kind: 'call' }>) {
     const chain = this.resolveDottedChain(expr.callee)
     if (!chain) {
-      this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ð´Ð¸Ð½Ð°Ð¼Ð¸Ñ‡ÐµÑÐºÐ¸Ðµ Ð²Ñ‹Ð·Ð¾Ð²Ñ‹ Ñ„ÑƒÐ½ÐºÑ†Ð¸Ð¹ Ð½Ðµ Ð¿Ð¾Ð´Ð´ÐµÑ€Ð¶Ð¸Ð²Ð°ÑŽÑ‚ÑÑ Ð² KraxVM v1`)
+      this.errors.push(`Строка ${expr.line}: динамические вызовы функций не поддерживаются в KraxVM v1`)
       this.code.u8(OP.PUSH_NIL)
       return
     }
@@ -877,7 +884,7 @@ export class LuaCompiler {
         return this.compileExpr(call('led.set',rgb ? rgb.map(num) : args))
       }
       if (['text','title','progress'].includes(dotted)) {
-        if(args.length!==1) this.errors.push('Ð¡Ñ‚Ñ€Ð¾ÐºÐ° '+line+': '+dotted+' Ð¾Ð¶Ð¸Ð´Ð°ÐµÑ‚ Ð¾Ð´Ð¸Ð½ Ð°Ñ€Ð³ÑƒÐ¼ÐµÐ½Ñ‚')
+        if(args.length!==1) this.errors.push('Строка '+line+': '+dotted+' ожидает один аргумент')
         const value = args[0] ?? num(0)
         if (dotted==='progress') return this.compileExpr(call('gfx.bar',[6,88,228,8].map(num).concat(value,num(0x0088ff))))
         return this.compileExpr(call('gfx.text',[call('str.str',[value]),num(8),num(dotted==='title'?6:36),num(2),num(0xffffff)]))
@@ -905,7 +912,7 @@ export class LuaCompiler {
       if (progress) this.compileExpr(progress)
       for (const key of entries.keys()) {
         if (!['title','subtitle','sub','progress','prog'].includes(String(key)))
-          this.errors.push('Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ' + expr.line + ': Ð½ÐµÐ¸Ð·Ð²ÐµÑÑ‚Ð½Ð¾Ðµ Ð¿Ð¾Ð»Ðµ ui.hero â€” ' + key)
+          this.errors.push('Строка ' + expr.line + ': неизвестное поле ui.hero — ' + key)
       }
       this.permMask |= KBC_PERM_BITS.ui
       this.code.u8(OP.SYS)
@@ -931,7 +938,7 @@ export class LuaCompiler {
     if (sys) {
       if (expr.args.length < sys.minArgs || expr.args.length > sys.maxArgs) {
         const range = sys.minArgs === sys.maxArgs ? `${sys.minArgs}` : `${sys.minArgs}..${sys.maxArgs}`
-        this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: '${sys.name}' Ð¾Ð¶Ð¸Ð´Ð°ÐµÑ‚ ${range} Ð°Ñ€Ð³ÑƒÐ¼ÐµÐ½Ñ‚Ð¾Ð², Ð¿ÐµÑ€ÐµÐ´Ð°Ð½Ð¾ ${expr.args.length}`)
+        this.errors.push(`Строка ${expr.line}: '${sys.name}' ожидает ${range} аргументов, передано ${expr.args.length}`)
       }
       for (const a of expr.args) this.compileExpr(a)
       this.permMask |= sys.permBit
@@ -945,7 +952,7 @@ export class LuaCompiler {
     const userFn = this.funcs.get(dotted)
     if (userFn) {
       if (expr.args.length !== userFn.params.length) {
-        this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ñ„ÑƒÐ½ÐºÑ†Ð¸Ñ '${userFn.name}' Ð¾Ð¶Ð¸Ð´Ð°ÐµÑ‚ ${userFn.params.length} Ð°Ñ€Ð³ÑƒÐ¼ÐµÐ½Ñ‚Ð¾Ð², Ð¿ÐµÑ€ÐµÐ´Ð°Ð½Ð¾ ${expr.args.length}`)
+        this.errors.push(`Строка ${expr.line}: функция '${userFn.name}' ожидает ${userFn.params.length} аргументов, передано ${expr.args.length}`)
       }
       for (const a of expr.args) this.compileExpr(a)
       this.code.u8(OP.CALL)
@@ -955,9 +962,9 @@ export class LuaCompiler {
     }
 
     if (normChain[0] === 'krax' || KNOWN_NAMESPACES.has(normChain[0])) {
-      this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ð½ÐµÐ¸Ð·Ð²ÐµÑÑ‚Ð½Ñ‹Ð¹ Ð¸Ð»Ð¸ Ð½ÐµÐ¿Ð¾Ð´Ð´ÐµÑ€Ð¶Ð¸Ð²Ð°ÐµÐ¼Ñ‹Ð¹ Ð²Ñ‹Ð·Ð¾Ð² SDK '${dotted}' Ð² KraxVM v1`)
+      this.errors.push(`Строка ${expr.line}: неизвестный или неподдерживаемый вызов SDK '${dotted}' в KraxVM v1`)
     } else {
-      this.errors.push(`Ð¡Ñ‚Ñ€Ð¾ÐºÐ° ${expr.line}: Ð²Ñ‹Ð·Ð¾Ð² Ð½ÐµÐ¸Ð·Ð²ÐµÑÑ‚Ð½Ð¾Ð¹ Ñ„ÑƒÐ½ÐºÑ†Ð¸Ð¸ '${dotted}'`)
+      this.errors.push(`Строка ${expr.line}: вызов неизвестной функции '${dotted}'`)
     }
     this.code.u8(OP.PUSH_NIL)
   }

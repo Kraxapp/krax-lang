@@ -192,7 +192,7 @@ export const KASM_DIRECTIVE_DOCS: ReadonlyArray<KasmDirectiveDoc> = [
     directive: '.hex / .db (сырой байткод)',
     syntax: '.hex 07 00 2B 20 00 03 · .db 0x04, "OK"',
     description: 'Вставляет произвольные байты инструкций напрямую в секцию `code` — удобно для ручного патчинга, компактных байтовых вставок или экспериментов с опкодами.',
-    example: `.fn on_mount\n  ; PUSH_I8 0, PUSH_I8 120, PUSH_I8 255, SYS led.set(0x0020) 3, POP\n  .hex 07 00 07 78 07 ff 2b 20 00 03 02\n  PUSH_NIL\n  RET`,
+    example: `.perm ui led\n.fn on_mount\n  ; PUSH_I8 0, PUSH_I8 120, PUSH_I32 255, SYS led.set(0x0020) 3, POP\n  .hex 07 00 07 78 08 ff 00 00 00 2b 20 00 03 02\n  PUSH_NIL\n  RET`,
   },
 ]
 

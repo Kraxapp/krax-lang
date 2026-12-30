@@ -1,6 +1,7 @@
 import {
   crc32,
-  crc32Hex,
+  KBC_ABSENT_FN,
+  MAX_KBC_BYTES,
   KBC_FLAG_WANTS_RAW_KEYS,
   KBC_FUNC_DESC_BYTES,
   KBC_HEADER_BYTES,
@@ -12,6 +13,7 @@ import {
   SYSCALL_BY_ID,
 } from './isa.ts'
 import { textDecoder } from './packer.ts'
+import { validateCode } from './validate.ts'
 import type { CompiledFuncInfo, DisassembledInstruction, DisassemblyResult, KbcHeaderInfo } from './types.ts'
 
 export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
@@ -45,10 +47,10 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
 
   const expectedMin =
     KBC_HEADER_BYTES + strCount * 2 + funcCount * KBC_FUNC_DESC_BYTES + strPoolBytes + codeBytes
-  if (bytes.byteLength < expectedMin) {
+  if (bytes.byteLength !== expectedMin || bytes.byteLength > MAX_KBC_BYTES) {
     return {
       ok: false,
-      errors: [`Повреждённый/обрезанный KBC1: ${bytes.byteLength} Б < ожидаемых ${expectedMin} Б`],
+      errors: [`Неверный размер KBC1: ${bytes.byteLength} Б, ожидалось ${expectedMin} Б, максимум ${MAX_KBC_BYTES} Б`],
       header: null,
       strings: [],
       functions: [],
@@ -87,18 +89,26 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
   const poolStart = cursor
   const poolSlice = bytes.subarray(poolStart, poolStart + strPoolBytes)
   const strings: string[] = []
+  let poolCursor = 0
   for (let i = 0; i < strCount; i++) {
     const off = strOffsets[i]
-    if (off >= poolSlice.byteLength) {
-      strings.push('')
-      continue
+    if (off !== poolCursor || off >= poolSlice.byteLength) {
+      errors.push(`Неверное смещение строки ${i}`)
+      break
     }
     let end = off
     while (end < poolSlice.byteLength && poolSlice[end] !== 0) end++
+    if (end === poolSlice.byteLength) {
+      errors.push(`Строка ${i} не завершена`)
+      break
+    }
+    poolCursor = end + 1
     strings.push(textDecoder.decode(poolSlice.subarray(off, end)))
   }
+  if (poolCursor !== poolSlice.byteLength) errors.push('Неверный размер пула строк')
 
   const functions: CompiledFuncInfo[] = rawFuncs.map((f) => {
+    if (f.nameStrIdx !== KBC_ABSENT_FN && f.nameStrIdx >= strCount) errors.push('Неверный индекс имени функции')
     let hookRole: CompiledFuncInfo['hookRole'] = null
     if (f.index === fnMount) hookRole = 'mount'
     else if (f.index === fnTick) hookRole = 'tick'
@@ -119,12 +129,19 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
 
   const codeStart = poolStart + strPoolBytes
   const code = bytes.subarray(codeStart, codeStart + codeBytes)
+  const invalid = validateCode({
+    code, functions, globalCount, strCount, permMask,
+    hooks: [fnMount, fnTick, fnAction, fnDraw, fnUnmount, initFn],
+  })
+  if (invalid) errors.push(invalid)
   const codeDv = new DataView(code.buffer, code.byteOffset, code.byteLength)
   const funcByEntry = new Map<number, CompiledFuncInfo>(functions.map((f) => [f.entryPc, f]))
 
   const instructions: DisassembledInstruction[] = []
+  const sum = crc32(bytes)
+  const checksum = sum.toString(16).padStart(8, '0')
   const lines: string[] = [
-    `; KBC1 v${version} · ${bytes.byteLength} B · CRC32=0x${crc32Hex(bytes)}`,
+    `; KBC1 v${version} · ${bytes.byteLength} B · CRC32=0x${checksum}`,
     `; title="${strings[0] ?? ''}" desc="${strings[1] ?? ''}"`,
     `; flags=0x${flags.toString(16).padStart(2, '0')} permMask=0x${permMask.toString(16).padStart(4, '0')} (${permMaskToAddonPermissions(permMask).join(', ')}) globals=${globalCount}`,
     '',
@@ -232,7 +249,6 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
     pc += def.bytes
   }
 
-  const sum = crc32(bytes)
   const header: KbcHeaderInfo = {
     version,
     flags,
@@ -252,7 +268,7 @@ export function disassembleKbc(bytes: Uint8Array): DisassemblyResult {
     codeBytes,
     totalBytes: bytes.byteLength,
     crc32: sum,
-    crc32Hex: crc32Hex(bytes),
+    crc32Hex: checksum,
   }
 
   return {

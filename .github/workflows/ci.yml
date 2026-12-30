@@ -32,6 +32,8 @@ jobs:
           console.log('Zero-dep & import hygiene OK');
           EOF
 
+      - run: npm test
+
       - name: Smoke-test compiler, disassembler, preview VM, and KbcFormat.hpp codegen
         run: |
           node --experimental-strip-types --input-type=module <<'EOF'

@@ -30,47 +30,17 @@ export function compileAddonToKbc(source: string, opts: CompileOptions = {}): Co
   const slug = (opts.slug || meta.slug || 'kraxlua-addon').toLowerCase()
   const description = opts.description?.trim() ?? meta.description ?? ''
 
-  if (!source.trim()) {
-    return {
-      ok: false,
-      mode: 'lua',
-      name,
-      slug,
-      description,
-      errors: ['Lua-код пуст'],
-      warnings: [],
-      detectedNamespaces: [],
-      requiredPermissions: ['ui'],
-      unsupportedNamespaces: [],
-      bannedHits: [],
-      bytecode: null,
-      header: null,
-      strings: [],
-      functions: [],
-    }
-  }
-
+  const fail = (errors: string[]): CompileResult => ({
+    ok: false, mode: 'lua', name, slug, description, errors, warnings: [],
+    detectedNamespaces: [], requiredPermissions: ['ui'], unsupportedNamespaces: [],
+    bannedHits: [], bytecode: null, header: null, strings: [], functions: [],
+  })
+  if (!source.trim()) return fail(['Lua-код пуст'])
   const lexed = tokenizeLua(source)
-  if (lexed.errors.length > 0) {
-    return {
-      ok: false,
-      mode: 'lua',
-      name,
-      slug,
-      description,
-      errors: lexed.errors,
-      warnings: [],
-      detectedNamespaces: [],
-      requiredPermissions: ['ui'],
-      unsupportedNamespaces: [],
-      bannedHits: [],
-      bytecode: null,
-      header: null,
-      strings: [],
-      functions: [],
-    }
-  }
+  if (lexed.errors.length) return fail(lexed.errors)
 
+  const compiler = new LuaCompiler(name, description, opts.permissions)
+  let res: ReturnType<LuaCompiler['compile']>
   let ast: LuaStmt[]
   try {
     ast = new LuaParser(lexed.tokens).parseProgram()
@@ -88,28 +58,11 @@ export function compileAddonToKbc(source: string, opts: CompileOptions = {}): Co
         )?.line ?? 1
       ast.push(...new LuaParser(helper.tokens.map((t) => ({ ...t, line: callLine }))).parseProgram())
     }
+    res = compiler.compile(ast)
   } catch (err) {
-    return {
-      ok: false,
-      mode: 'lua',
-      name,
-      slug,
-      description,
-      errors: [err instanceof Error ? err.message : 'Синтаксическая ошибка KraxLua'],
-      warnings: [],
-      detectedNamespaces: [],
-      requiredPermissions: ['ui'],
-      unsupportedNamespaces: [],
-      bannedHits: [],
-      bytecode: null,
-      header: null,
-      strings: [],
-      functions: [],
-    }
+    if (err instanceof RangeError) return fail(['Слишком глубокая вложенность. Разбейте выражение на несколько строк с промежуточными переменными.'])
+    return fail([err instanceof Error ? err.message : 'Синтаксическая ошибка KraxLua'])
   }
-
-  const compiler = new LuaCompiler(name, description, opts.permissions)
-  const res = compiler.compile(ast)
   const allErrors = [...res.errors]
 
   const packed =

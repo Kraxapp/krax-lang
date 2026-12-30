@@ -1,11 +1,74 @@
 import type { CompileResult } from './compiler.ts'
 import { OP, SYSCALL_BY_ID } from './isa.ts'
 
-type Value = string | number | boolean | null | Value[]
-const truth = (v: Value) => v === '' || Boolean(v)
-const num = (v: Value) => (typeof v === 'number' || typeof v === 'boolean' ? Number(v) : 0)
-const str = (v: Value) => (Array.isArray(v) ? '[array]' : String(v ?? 'nil').slice(0, 191))
+// The board keeps int32 and float32 distinct even when a float is integral.
+// Expose plain numbers to callers and retain the tag on internal operands.
+class FloatValue {
+  readonly value: number
+  constructor(value: number) { this.value = Math.fround(value) }
+  toString() { return String(this.value) }
+}
+type Value = string | number | boolean | null | Value[] | FloatValue
+const scalar = (v: Value) => v instanceof FloatValue ? v.value : v
+const truth = (v: Value) => v === '' || Boolean(scalar(v))
+const num = (v: Value) => v instanceof FloatValue ? v.value : typeof v === 'number' || typeof v === 'boolean' ? Number(v) : 0
+const int = (v: Value) => Math.min(2147483647, Math.max(-2147483648, Math.trunc(num(v)))) || 0
 const utf8Enc = new TextEncoder()
+function truncateUtf8(value: string, limit: number) {
+  if (value.length * 3 <= limit) return value
+  let bytes = 0
+  let units = 0
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)!
+    bytes += cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4
+    if (bytes > limit) break
+    units += ch.length
+  }
+  return value.slice(0, units)
+}
+const str = (v: Value, bytes = 95) => truncateUtf8(Array.isArray(v) ? '[array]' : String(v ?? 'nil'), bytes)
+
+function binary(op: number, a: Value, b: Value): Value {
+  // Avoid evaluating *every* opcode (including encoding both strings) for each add.
+  if (op === OP.EQ) return scalar(a) === scalar(b)
+  if (op === OP.NEQ) return scalar(a) !== scalar(b)
+  if (op === OP.CONCAT) return truncateUtf8(str(a, 191) + str(b, 191), 191)
+  if (op >= OP.LT && op <= OP.GE) {
+    const strings = typeof a === 'string' && typeof b === 'string'
+    const x = strings ? cmpUtf8Bytes(a, b) : num(a)
+    const y = strings ? 0 : num(b)
+    return op === OP.LT ? x < y : op === OP.LE ? x <= y : op === OP.GT ? x > y : x >= y
+  }
+  if (op >= OP.BAND && op <= OP.SHR) {
+    const x = int(a), y = int(b)
+    switch (op) {
+      case OP.BAND: return x & y
+      case OP.BOR: return x | y
+      case OP.BXOR: return x ^ y
+      case OP.SHL: return x << y
+      case OP.SHR: return (x >>> y) | 0
+    }
+  }
+  if (op === OP.DIV || a instanceof FloatValue || b instanceof FloatValue) {
+    const x = Math.fround(num(a)), y = Math.fround(num(b))
+    switch (op) {
+      case OP.ADD: return new FloatValue(x + y)
+      case OP.SUB: return new FloatValue(x - y)
+      case OP.MUL: return new FloatValue(x * y)
+      case OP.DIV: return new FloatValue(y === 0 ? 0 : x / y)
+      case OP.MOD: return new FloatValue(y === 0 ? 0 : x % y)
+    }
+  } else {
+    const x = num(a), y = num(b)
+    switch (op) {
+      case OP.ADD: return (x + y) | 0
+      case OP.SUB: return (x - y) | 0
+      case OP.MUL: return Math.imul(x, y)
+      case OP.MOD: return y === 0 ? 0 : (x % y) | 0
+    }
+  }
+  throw Error('Неизвестная инструкция')
+}
 function cmpUtf8Bytes(a: string, b: string): number {
   const ba = utf8Enc.encode(a)
   const bb = utf8Enc.encode(b)
@@ -15,25 +78,16 @@ function cmpUtf8Bytes(a: string, b: string): number {
   }
   return ba.length - bb.length
 }
-const DARK_THEME_RGB565: Record<string, number> = {
-  bg: 0x0021,
-  surface: 0x18e3,
-  surfacealt: 0x2124,
-  surfacehi: 0x2965,
-  divider: 0x31a6,
-  textprimary: 0xef7d,
-  text: 0xef7d,
-  textsecondary: 0x9cd3,
-  textdim: 0x6b6d,
-  dim: 0x6b6d,
-  accent: 0x045f,
-  accentbright: 0x45bf,
-  accentsoft: 0x01ab,
-  onaccent: 0xffff,
-  ok: 0x2e8b,
-  warn: 0xfd20,
-  danger: 0xf986,
-}
+const themeTokens = [
+  'bg', 'surface', 'surfacealt', 'surfacehi', 'divider', 'textprimary', 'textsecondary',
+  'textdim', 'accent', 'accentbright', 'accentsoft', 'onaccent', 'ok', 'warn', 'danger',
+]
+const themeColors = [
+  0x05070a, 0x10141b, 0x171f2c, 0x202b3d, 0x1a222f, 0xf4f7fb, 0x99a7ba, 0x66758a,
+  0x304dff, 0x60a5fa, 0x132542, 0xf8fafc, 0x22c55e, 0xf59e0b, 0xef4444,
+].map(c => ((c >> 8) & 0xf800) | ((c >> 5) & 0x07e0) | ((c >> 3) & 0x1f))
+const actionKinds = ['none', 'up', 'down', 'left', 'right', 'select', 'back', 'action', 'shortcut', 'delete', 'char']
+
 export type Draw = [string, ...(number | string)[]]
 export class Preview {
   static readonly GAS_LIMIT = 48000
@@ -64,10 +118,17 @@ export class Preview {
   storage = new Map<string, string>()
   frames: { name: string; locals: Value[]; pc: number }[] = []
   private runner?: Generator<void, void>
+  private readonly floatGlobals = new Set<number>()
+  private readonly sourceLines = new Map<number, number>()
+  private textUsed = 0
+  private halted = false
   private gas = 0
   private step = false
   constructor(program: CompileResult) {
     this.program = program
+    for (const { pc, line } of program.debug?.lines ?? []) {
+      if (!this.sourceLines.has(pc)) this.sourceLines.set(pc, line)
+    }
     const bytes = program.bytecode
     if (!bytes || !program.header) throw Error('Ошибка сборки')
     this.data = new DataView(
@@ -86,17 +147,40 @@ export class Preview {
     }
     this.paused = false
     this.step = step
-    this.paused = !this.runner!.next().done
+    try {
+      this.paused = !this.runner!.next().done
+    } catch (error) {
+      this.frames.length = 0
+      this.stopped = true
+      throw error
+    }
   }
   private *dispatch(event: string): Generator<void, void> {
+    const h = this.program.header!
+    const handlers: Record<string, number> = {
+      init: h.initFn, mount: h.fnMount, draw: h.fnDraw, tick: h.fnTick, action: h.fnAction,
+    }
     for (const role of event === 'mount' ? ['init', 'mount', 'draw'] : [event, 'draw']) {
-      const fn = this.program.functions.find((f) => f.hookRole === role)
+      const fn = this.program.functions[handlers[role]]
       if (!fn || this.stopped) continue
       this.lastRole = role
       this.gas = Preview.GAS_LIMIT
-      if (role === 'draw') this.commands = []
+      this.halted = false
+      if (role === 'draw') {
+        this.commands = []
+        this.textUsed = 0
+      }
+      const args: Value[] = []
+      if (role === 'tick') {
+        if (fn.argCount >= 2) args.push(null)
+        args.push(this.clock | 0)
+      } else if (role === 'action') {
+        const kind = Math.max(0, actionKinds.indexOf(this.action))
+        if (fn.argCount === 2) args.push(null)
+        args.push(kind, this.char, this.repeat)
+      }
       try {
-        yield* this.invoke(fn.index, role === 'tick' ? [null, this.clock] : [])
+        yield* this.invoke(fn.index, args, 0, 0)
       } finally {
         const used = Math.min(Preview.GAS_LIMIT, Math.max(0, Preview.GAS_LIMIT - this.gas))
         this.lastGasUsed = used
@@ -110,9 +194,10 @@ export class Preview {
       }
     }
   }
-  private *invoke(index: number, args: Value[]): Generator<void, Value> {
+  private *invoke(index: number, args: Value[], baseStack: number, baseLocal: number): Generator<void, Value> {
     const f = this.program.functions[index]
     if (!f || this.frames.length >= 16) throw Error('Недоступная функция или переполнение стека')
+    if (baseLocal + f.localCount > 256) throw Error('Превышен лимит локальных слотов KraxVM (256)')
     const locals: Value[] = Array(f.localCount).fill(null)
     args.slice(0, f.argCount).forEach((a, i) => (locals[i] = a))
     const frame = { name: f.name, locals, pc: f.entryPc }
@@ -133,16 +218,17 @@ export class Preview {
       pc += 2
       return d.getUint16(pc - 2, true)
     }
-    while (pc < f.entryPc + f.codeLen && !this.stopped) {
-      if (pc < f.entryPc || --this.gas < 0 || stack.length > 128) throw Error('Превышен лимит KraxVM')
+    while (pc < f.entryPc + f.codeLen && !this.stopped && !this.halted) {
+      if (pc < f.entryPc || --this.gas < 0) throw Error('Превышен лимит KraxVM')
       frame.pc = pc
-      const mark = this.program.debug?.lines.find((m) => m.pc === pc)
+      const mark = this.sourceLines.get(pc)
       if (mark) {
-        this.line = mark.line
+        this.line = mark
         if (this.step || this.breakpoint === this.line) yield
       }
       const op = byte()
-      if (op === OP.RET || op === OP.HALT) break
+      if (op === OP.HALT) this.halted = true
+      if (op === OP.RET || this.halted) break
       switch (op) {
         case OP.NOP:
           break
@@ -169,18 +255,26 @@ export class Preview {
           pc += 4
           break
         case OP.PUSH_F32:
-          stack.push(d.getFloat32(pc, true))
+          stack.push(new FloatValue(d.getFloat32(pc, true)))
           pc += 4
           break
         case OP.PUSH_STR:
           stack.push(this.program.strings[word()])
           break
-        case OP.LOAD_G:
-          stack.push(this.globals[word()] ?? null)
+        case OP.LOAD_G: {
+          const slot = word()
+          const value = this.globals[slot] ?? null
+          stack.push(this.floatGlobals.has(slot) ? new FloatValue(num(value)) : value)
           break
-        case OP.STORE_G:
-          this.globals[word()] = pop()
+        }
+        case OP.STORE_G: {
+          const slot = word()
+          const value = pop()
+          if (value instanceof FloatValue) this.floatGlobals.add(slot)
+          else this.floatGlobals.delete(slot)
+          this.globals[slot] = scalar(value)
           break
+        }
         case OP.LOAD_L:
           stack.push(locals[byte()] ?? null)
           break
@@ -194,26 +288,28 @@ export class Preview {
           break
         }
         case OP.GET_IDX: {
-          const i = num(pop()),
+          const i = int(pop()),
             a = pop()
-          stack.push(Array.isArray(a) || typeof a === 'string' ? (a[i] ?? null) : null)
+          stack.push(typeof a === 'string' ? Array.from(a)[i] ?? null : Array.isArray(a) ? a[i] ?? null : null)
           break
         }
         case OP.SET_IDX: {
           const v = pop(),
-            i = num(pop()),
+            i = int(pop()),
             a = pop()
           if (Array.isArray(a) && i >= 0 && i < 32) a[i] = v
           break
         }
-        case OP.NEG:
-          stack.push(-num(pop()))
+        case OP.NEG: {
+          const value = pop()
+          stack.push(value instanceof FloatValue ? new FloatValue(-value.value) : (-num(value)) | 0)
           break
+        }
         case OP.NOT:
           stack.push(!truth(pop()))
           break
         case OP.BNOT:
-          stack.push(~num(pop()))
+          stack.push(~int(pop()))
           break
         case OP.JMP:
         case OP.JZ:
@@ -236,39 +332,16 @@ export class Preview {
             }
             stack.push(this.sys(sysDef.name, params))
           } else {
-            stack.push(yield* this.invoke(id, params))
+            stack.push(yield* this.invoke(id, params, baseStack + stack.length, baseLocal + f.localCount))
           }
           break
         }
         default: {
-          const b = pop(),
-            a = pop(),
-            x = num(a),
-            y = num(b)
-          const strCmp = typeof a === 'string' && typeof b === 'string' ? cmpUtf8Bytes(a, b) : null
-          const result: Record<number, Value> = {
-            [OP.ADD]: x + y,
-            [OP.SUB]: x - y,
-            [OP.MUL]: x * y,
-            [OP.DIV]: y ? x / y : 0,
-            [OP.MOD]: y ? x % y : 0,
-            [OP.EQ]: a === b,
-            [OP.NEQ]: a !== b,
-            [OP.LT]: strCmp !== null ? strCmp < 0 : x < y,
-            [OP.LE]: strCmp !== null ? strCmp <= 0 : x <= y,
-            [OP.GT]: strCmp !== null ? strCmp > 0 : x > y,
-            [OP.GE]: strCmp !== null ? strCmp >= 0 : x >= y,
-            [OP.BAND]: x & y,
-            [OP.BOR]: x | y,
-            [OP.BXOR]: x ^ y,
-            [OP.SHL]: x << y,
-            [OP.SHR]: x >> y,
-            [OP.CONCAT]: (str(a) + str(b)).slice(0, 191),
-          }
-          if (!(op in result)) throw Error('Неизвестная инструкция')
-          stack.push(result[op])
+          const b = pop()
+          stack.push(binary(op, pop(), b))
         }
       }
+      if (baseStack + stack.length > 128) throw Error('Превышен лимит стека KraxVM (128)')
     }
     this.frames.pop()
     return stack.pop() ?? null
@@ -279,7 +352,7 @@ export class Preview {
       y = num(b)
     switch (name) {
       case 'input.kind':
-        return this.action
+        return this.action || 'none'
       case 'input.ch':
         return this.char
       case 'input.repeat':
@@ -288,7 +361,7 @@ export class Preview {
       case 'power.charging':
         return false
       case 'sys.millis':
-        return this.clock
+        return this.clock | 0
       case 'sys.exit':
         this.stopped = true
         return null
@@ -300,10 +373,13 @@ export class Preview {
         return 240
       case 'ui.height':
         return 106
-      case 'ui.theme':
+      case 'ui.theme': {
         if (args.length === 0) return 0
-        if (typeof a === 'string') return DARK_THEME_RGB565[a.toLowerCase()] ?? DARK_THEME_RGB565.accentbright
-        return Object.values(DARK_THEME_RGB565)[Math.max(0, Math.floor(x))] ?? 0
+        if (typeof a !== 'string') return themeColors[int(a)] ?? 0
+        const name = a.toLowerCase()
+        const token = name === 'text' ? 'textprimary' : name === 'dim' ? 'textdim' : name
+        return themeColors[themeTokens.indexOf(token)] ?? themeColors[9]
+      }
       case 'gfx.rgb565': {
         const c8 = (v: number) => Math.max(0, Math.min(255, Math.floor(v)))
         const r = c8(x),
@@ -314,48 +390,76 @@ export class Preview {
       case 'imu.ok':
         return true
       case 'imu.pitch':
-        return this.pitch
+        return new FloatValue(this.pitch)
       case 'imu.roll':
-        return this.roll
+        return new FloatValue(this.roll)
       case 'power.pct':
         return this.battery
       case 'str.str':
         return str(a)
-      case 'str.num':
-        return Number(str(a)) || 0
-      case 'str.len':
-        return Array.isArray(a) ? a.length : utf8Enc.encode(str(a)).length
-      case 'str.sub': {
-        const chars = Array.from(str(a))
-        const start = Math.max(0, Math.floor(y))
-        if (start >= chars.length) return ''
-        if (c === undefined) return chars.slice(start).join('')
-        const takeCount = Math.max(0, Math.floor(num(c)))
-        return chars.slice(start, start + takeCount).join('')
+      case 'str.num': {
+        if (a instanceof FloatValue || typeof a === 'number') return a
+        if (typeof a === 'boolean') return Number(a)
+        if (typeof a !== 'string') return null
+        const raw = a.trim()
+        if (!/^[+-]?(?:0x[0-9a-f]+|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)$/i.test(raw)) return null
+        const hex = /^[+-]?0x/i.test(raw)
+        const n = hex ? parseInt(raw, 16) : Number(raw)
+        if (!Number.isFinite(Math.fround(n))) return null
+        if (!hex && /[.e]/i.test(raw)) return new FloatValue(n)
+        return n >= -2147483648 && n <= 2147483647 ? n : null
       }
-      case 'math.rand':
-        return !args.length
-          ? Math.random()
-          : args.length === 1
-            ? Math.floor(Math.random() * Math.max(1, x))
-            : x + Math.floor(Math.random() * Math.max(1, y - x + 1))
+      case 'str.len':
+        return Array.isArray(a) ? a.length : typeof a === 'string' ? utf8Enc.encode(a).length : 0
+      case 'str.sub': {
+        if (typeof a !== 'string') return ''
+        const chars = Array.from(a)
+        const start = Math.max(0, int(b))
+        const end = c === undefined ? undefined : start + Math.max(0, int(c))
+        return truncateUtf8(chars.slice(start, end).join(''), 1024)
+      }
+      case 'math.rand': {
+        if (!args.length) return new FloatValue(Math.floor(Math.random() * 16777216) / 16777216)
+        const lo = args.length === 1 ? 0 : int(a)
+        const hi = args.length === 1 ? int(a) - 1 : int(b)
+        return lo + Math.floor(Math.random() * Math.max(1, hi - lo + 1))
+      }
       case 'math.floor':
+        return int(Math.floor(x))
       case 'math.abs':
+        return a instanceof FloatValue ? new FloatValue(Math.abs(x)) : Math.min(2147483647, Math.abs(x))
       case 'math.cos':
+        return new FloatValue(Math.cos(Math.fround(x)))
       case 'math.sin':
+        return new FloatValue(Math.sin(Math.fround(x)))
       case 'math.sqrt':
-        return Math[name.slice(5) as 'floor'](x)
+        return new FloatValue(x > 0 ? Math.sqrt(Math.fround(x)) : 0)
       case 'math.min':
-        return Math.min(x, y)
-      case 'math.max':
-        return Math.max(x, y)
+      case 'math.max': {
+        const n = name === 'math.min' ? Math.min(x, y) : Math.max(x, y)
+        return a instanceof FloatValue || b instanceof FloatValue ? new FloatValue(n) : n
+      }
       case 'store.get':
-        return this.storage.get(str(a)) ?? b ?? null
-      case 'store.set':
-        if (this.storage.size >= 128 && !this.storage.has(str(a))) return false
-        if (b == null) this.storage.delete(str(a))
-        else this.storage.set(str(a), str(b))
+      case 'store.set': {
+        const key = (typeof a === 'string' ? a : str(a)).replace(/[\r\n]/g, ' ').replace(/=/g, '_')
+        const validKey = key.length > 0 && utf8Enc.encode(key).length <= 47
+        if (name === 'store.get') return (validKey ? this.storage.get(key) : undefined) ?? b ?? null
+        if (!validKey) return false
+        if (b == null) {
+          this.storage.delete(key)
+          return true
+        }
+        if (this.storage.size >= 64 && !this.storage.has(key)) return false
+        const value = (typeof b === 'string' ? b : str(b)).replace(/[\r\n]/g, ' ')
+        if (utf8Enc.encode(value).length > 95) return false
+        let size = utf8Enc.encode(key + '=' + value).length + 1
+        for (const [k, v] of this.storage) {
+          if (k !== key) size += utf8Enc.encode(k + '=' + v).length + 1
+        }
+        if (size > 2048) return false
+        this.storage.set(key, value)
         return true
+      }
       case 'led.set':
         this.led = 'rgb(' + [x, y, num(c)].join(',') + ')'
         return true
@@ -370,8 +474,24 @@ export class Preview {
         return true
       default:
         if (name.startsWith('gfx.') || name.startsWith('ui.')) {
+          if (name === 'gfx.clear') {
+            this.commands = []
+            this.textUsed = 0
+          }
+          const visible = args.map(v => typeof scalar(v) === 'number' ? num(v) : str(v))
+          const text = (index: number, limit: number) => {
+            const value = args[index] == null && index > 0 ? '' : str(args[index], limit)
+            this.textUsed += utf8Enc.encode(value).length + 1
+            if (index < args.length) visible[index] = value
+          }
+          if (name === 'gfx.text') text(0, 95)
+          if (name === 'ui.hero' || (name === 'ui.card' && typeof a === 'string')) {
+            text(0, 39)
+            text(1, name === 'ui.hero' ? 47 : 63)
+          }
+          if (this.textUsed > 768) throw Error('Превышен лимит текста на кадр (768 Б)')
           if (this.commands.length >= Preview.DRAW_LIMIT) throw Error(`Больше ${Preview.DRAW_LIMIT} команд отрисовки`)
-          this.commands.push([name, ...args.map((v) => (typeof v === 'number' ? v : str(v)))])
+          this.commands.push([name, ...visible])
           return null
         }
         this.notes.add(name + ' доступно только на устройстве')

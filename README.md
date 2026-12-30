@@ -47,10 +47,12 @@ See [KRAXLUA.md](./KRAXLUA.md) for the full language guide (`when`/`draw`/`count
 | `compiler.ts` | Unified entry point (`compileAddonToKbc`, `compileKasmToKbc`, `disassembleKbc`, `formatHexDump`) |
 | `lua-lexer.ts` / `lua-parser.ts` / `lua-compiler.ts` | KraxLua lexer, AST parser, and bytecode compiler |
 | `kasm.ts` | KraxASM + `.hex`/`.db` assembler |
-| `packer.ts` / `disasm.ts` / `types.ts` | KBC1 packer, disassembler, and shared TypeScript types |
+| `packer.ts` / `validate.ts` / `disasm.ts` / `types.ts` | KBC1 packer, instruction validation, disassembler, and shared TypeScript types |
 | `preview.ts` | Headless KraxVM emulator for browser and Node |
 | `widgets.ts` / `docs-data.ts` / `reference.ts` | UI widget snippets and documentation metadata |
 | `scripts/gen-kbc-format.mjs` | Generates `KbcFormat.hpp` for `KraxFW` directly from `isa.ts` |
+
+Run `npm test` with Node.js 22.19 or later. The regression suite checks the bundled examples, source diagnostics, VM limits, numeric semantics, and KBC1 validation without installing dependencies.
 
 ## C++ Header Codegen
 

@@ -110,16 +110,20 @@ export class LuaParser {
         local ${prefix}time = ${seconds}
         local ${prefix}percent = 0
         function ${name}.toggle()
-          if ${left} <= 0 then ${left} = ${ms} end
+          if ${left} <= 0 then
+            ${left} = ${ms}
+            ${prefix}time = ${seconds}
+            ${prefix}percent = 0
+          end
           ${last} = sys.millis()
           ${run} = not ${run}
         end
       `))
       const code=part(`
         if ${run} then
-          local now = sys.millis()
-          ${left} = math.max(0, ${left} - (now - ${last}))
-          ${last} = now
+          local ${prefix}now = sys.millis()
+          ${left} = math.max(0, ${left} - (${prefix}now - ${last}))
+          ${last} = ${prefix}now
           ${prefix}time = math.floor((${left} + 999) / 1000)
           ${prefix}percent = 100 - math.floor(${left} / ${ms} * 100)
           if ${left} <= 0 then ${run} = false end

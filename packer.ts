@@ -1,6 +1,5 @@
 import {
   crc32,
-  crc32Hex,
   KBC_FLAG_WANTS_RAW_KEYS,
   KBC_FUNC_DESC_BYTES,
   KBC_HEADER_BYTES,
@@ -12,6 +11,7 @@ import {
   permMaskToAddonPermissions,
 } from './isa.ts'
 import type { KbcHeaderInfo, KraxSourceMode, PackInput } from './types.ts'
+import { validateCode } from './validate.ts'
 
 export const textEncoder = new TextEncoder()
 export const textDecoder = new TextDecoder()
@@ -22,19 +22,19 @@ export function detectSourceMode(source: string): KraxSourceMode {
     const trimmed = raw.trim()
     if (!trimmed) continue
     if (/^(?:--|;|#)?\s*@mode\s+kasm\b/i.test(trimmed)) return 'kasm'
-    if (/^(?:\.fn|\.perm|\.flags|\.global|\.str|\.hex|\.db|\.name|\.desc|\.entry)\b/i.test(trimmed)) {
+    if (/^\.(?:fn|perm|flags|globals?|str|hex|db|name|desc|entry)\b/i.test(trimmed)) {
       return 'kasm'
     }
-    if (trimmed.startsWith(';') || trimmed.startsWith('--') || trimmed.startsWith('#')) continue
+    if (/^(?:;|--|#|\/\/)/.test(trimmed)) continue
     break
   }
   return 'lua'
 }
 
 export function extractHeaderMeta(source: string): { name?: string; slug?: string; description?: string } {
-  const nameMatch = source.match(/(?:--|;|#)\s*@?name\s*:?\s*(.+)/i)
-  const slugMatch = source.match(/(?:--|;|#)\s*@?slug\s*:?\s*([a-z0-9][a-z0-9_-]{1,39})/i)
-  const descMatch = source.match(/(?:--|;|#)\s*@?desc(?:ription)?\s*:?\s*(.+)/i)
+  const nameMatch = source.match(/^[ \t]*(?:--|;|#)[ \t]*@?name\b[ \t]*:?[ \t]*(.+)/im)
+  const slugMatch = source.match(/^[ \t]*(?:--|;|#)[ \t]*@?slug\b[ \t]*:?[ \t]*([a-z0-9][a-z0-9_-]{1,39})[ \t]*$/im)
+  const descMatch = source.match(/^[ \t]*(?:--|;|#)[ \t]*@?desc(?:ription)?\b[ \t]*:?[ \t]*(.+)/im)
   return {
     name: nameMatch?.[1]?.trim() || undefined,
     slug: slugMatch?.[1]?.toLowerCase() || undefined,
@@ -51,6 +51,7 @@ export function packKbcBinary(input: PackInput): { bytes: Uint8Array | null; hea
     errors.push(`Число функций должно быть от 1 до ${MAX_KBC_FUNCS} (сейчас ${input.functions.length})`)
   }
 
+  if (input.strings.some(s => s.includes('\0'))) errors.push('Строка KBC1 не может содержать нулевой байт')
   const encodedStrs = input.strings.map((s) => textEncoder.encode(s))
   const strOffsets: number[] = []
   let strPoolBytes = 0
@@ -68,6 +69,14 @@ export function packKbcBinary(input: PackInput): { bytes: Uint8Array | null; hea
 
   if (totalBytes > MAX_KBC_BYTES) {
     errors.push(`Размер байткода KBC1 превышает лимит ${MAX_KBC_BYTES} Б (${totalBytes} Б)`)
+  }
+  if (!errors.length) {
+    const invalid = validateCode({
+      ...input,
+      strCount: input.strings.length,
+      hooks: [input.fnMount, input.fnTick, input.fnAction, input.fnDraw, input.fnUnmount, input.initFn],
+    })
+    if (invalid) errors.push(invalid)
   }
   if (errors.length > 0) {
     return { bytes: null, header: null, errors }
@@ -104,7 +113,7 @@ export function packKbcBinary(input: PackInput): { bytes: Uint8Array | null; hea
 
   for (const fn of input.functions) {
     const nameIdx = input.strings.indexOf(fn.name)
-    dv.setUint16(cursor, Math.max(0, nameIdx) & 0xffff, true)
+    dv.setUint16(cursor, nameIdx < 0 ? 0xffff : nameIdx, true)
     dv.setUint8(cursor + 2, fn.argCount & 0xff)
     dv.setUint8(cursor + 3, fn.localCount & 0xff)
     dv.setUint16(cursor + 4, fn.entryPc & 0xffff, true)
@@ -140,7 +149,7 @@ export function packKbcBinary(input: PackInput): { bytes: Uint8Array | null; hea
     codeBytes: input.code.byteLength,
     totalBytes,
     crc32: sum,
-    crc32Hex: crc32Hex(out),
+    crc32Hex: sum.toString(16).padStart(8, '0'),
   }
   return { bytes: out, header, errors: [] }
 }
