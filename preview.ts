@@ -1,7 +1,11 @@
 import type { CompileResult } from './compiler.ts'
 import { MAX_KBC_STACK, OP, SYSCALL_BY_ID, VM_LIMITS } from './isa.ts'
 import { DynamicText, FloatValue, PreviewMemory, scalar, str, truncateUtf8, utf8Enc, type Value } from './preview-memory.ts'
+import { hsv, ledOff, rgb, supportsQrPayload } from './preview-output.ts'
 
+const rawText = (v: Value) => v instanceof DynamicText ? v.value : v
+const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v))
+const channel = (v: Value) => clamp(int(v), 0, 255)
 const truth = (v: Value) => scalar(v) === '' || Boolean(scalar(v))
 const num = (v: Value) => v instanceof FloatValue ? v.value : typeof v === 'number' || typeof v === 'boolean' ? Number(v) : 0
 const int = (v: Value) => Math.min(2147483647, Math.max(-2147483648, Math.trunc(num(v)))) || 0
@@ -78,7 +82,7 @@ const themeColors = [
 ].map(c => ((c >> 8) & 0xf800) | ((c >> 5) & 0x07e0) | ((c >> 3) & 0x1f))
 const actionKinds = ['none', 'up', 'down', 'left', 'right', 'select', 'back', 'action', 'shortcut', 'delete', 'char']
 
-export type Draw = [string, ...(number | string)[]]
+export type Draw = [string, ...(number | string | null)[]]
 export class Preview {
   static readonly GAS_LIMIT = VM_LIMITS.instructions
   static readonly DRAW_LIMIT = VM_LIMITS.drawCommands
@@ -99,7 +103,10 @@ export class Preview {
   }
   notes = new Set<string>()
   sounds: number[][] = []
-  led = '#242424'
+  private volume = 65
+  led = ledOff
+  firmwareVersion = 'preview'
+  keepAwake = false
   pitch = 0
   roll = 0
   battery = 85
@@ -376,7 +383,7 @@ export class Preview {
     return stack.pop() ?? null
   }
   private sys(name: string, args: Value[]): Value {
-    const [a, b, c] = args.map(value => value instanceof DynamicText ? value.value : value),
+    const a = rawText(args[0]), b = rawText(args[1]), c = rawText(args[2]),
       x = num(a),
       y = num(b)
     switch (name) {
@@ -389,6 +396,8 @@ export class Preview {
       case 'input.g0':
       case 'power.charging':
         return false
+      case 'sys.fw':
+        return this.memory.text(this.firmwareVersion)
       case 'sys.millis':
         return this.clock | 0
       case 'sys.exit':
@@ -405,8 +414,13 @@ export class Preview {
         this.toastTime = this.clock
         return null
       case 'ui.invalidate':
+        return null
       case 'power.keep_awake':
+        this.keepAwake = truth(a)
+        return this.keepAwake
       case 'audio.stop':
+        this.sounds.length = 0
+        this.volume = 65
         return null
       case 'ui.width':
         return 240
@@ -420,11 +434,7 @@ export class Preview {
         return themeColors[themeTokens.indexOf(token)] ?? themeColors[9]
       }
       case 'gfx.rgb565': {
-        const c8 = (v: number) => Math.max(0, Math.min(255, Math.floor(v)))
-        const r = c8(x),
-          g = c8(y),
-          b8 = c8(num(c))
-        return ((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b8 >> 3)
+        return ((channel(a) & 0xf8) << 8) | ((channel(b) & 0xfc) << 3) | (channel(c) >> 3)
       }
       case 'imu.ok':
         return true
@@ -500,24 +510,36 @@ export class Preview {
         return true
       }
       case 'led.set':
-        this.led = 'rgb(' + [x, y, num(c)].join(',') + ')'
-        return true
+        this.led = rgb(channel(a), channel(b), channel(c))
+        return null
       case 'led.off':
-        this.led = '#242424'
+        this.led = ledOff
         return null
       case 'led.hsv':
-        this.led = 'hsl(' + x + ' ' + y / 2.55 + '% ' + num(c) / 5.1 + '%)'
+        this.led = hsv(x, y, num(c), b instanceof FloatValue || c instanceof FloatValue)
+        return null
+      case 'audio.tone': {
+        if (this.sounds.length >= 4) return false
+        if (args.length >= 3) this.volume = clamp(int(c), 0, 100)
+        this.sounds.push([clamp(int(a), 120, 12000), args.length >= 2 ? clamp(int(b), 10, 500) : 80, this.volume])
         return true
-      case 'audio.tone':
-        if (this.sounds.length < 4) this.sounds.push([x, y || 80])
-        return true
+      }
       default:
         if (name.startsWith('gfx.') || name.startsWith('ui.')) {
           if (name === 'gfx.clear') {
             this.drawing = []
             this.textUsed = 0
           }
-          const visible = args.map(v => typeof scalar(v) === 'number' ? num(v) : str(v))
+          const visible = args.map(v => {
+            const item = scalar(v)
+            return typeof item === 'string' || item === null ? item : int(v)
+          })
+          const qr = name === 'gfx.qr'
+          if (qr) {
+            const payload = typeof a === 'string' ? a : str(a)
+            visible[0] = supportsQrPayload(payload) ? payload : ''
+          }
+          if (name === 'ui.card' && typeof a !== 'string' && args.length >= 5) visible[4] = Number(truth(args[4]))
           const text = (index: number, limit: number) => {
             const value = args[index] == null && index > 0 ? '' : str(args[index], limit)
             this.textUsed += utf8Enc.encode(value).length + 1
@@ -531,7 +553,7 @@ export class Preview {
           if (this.textUsed > VM_LIMITS.drawTextBytes) throw Error(`Превышен лимит текста на кадр (${VM_LIMITS.drawTextBytes} Б)`)
           if (this.drawing.length >= Preview.DRAW_LIMIT) throw Error(`Больше ${Preview.DRAW_LIMIT} команд отрисовки`)
           this.drawing.push([name, ...visible])
-          return null
+          return qr ? visible[0] !== '' : null
         }
         this.notes.add(name + ' доступно только на устройстве')
         return null

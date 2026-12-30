@@ -55,6 +55,28 @@ test('loop bounds and multiple assignment read the original values and evaluate 
   assert.ok(b.debug.locals.every(l => l.end > l.start))
 })
 
+test('hex literals use a full KBC1 word including the sign bit', () => {
+  const vm = run('a=0xFFFFFFFF\nb=0x80000000 & 255\nc=0x80000000 >> 31\nd=-0x80000000\ne=-0xffffffff')
+  assert.deepEqual(vm.globals, [-1, 0, 1, -2147483648, 1])
+  assert.match(build('a=0x100000000').errors[0], /32 бит/)
+})
+
+test('numeric for stops on overflow or a lost float32 increment and owns its cursor', () => {
+  for (const [bounds, count] of [
+    ['2147483647,2147483647', 1], ['-2147483648,-2147483648,-1', 1],
+    ['16777216.0,16777218,1.0', 1], ['2147483645,2147483647,2', 2],
+    ['lo+1,lo,-stride', 2], ['hi-1,hi,stride', 2], ['4,1,-stride', 4], ['1,4,-stride', 0],
+    ['1.0,2.0,0.5', 3], ['1,4,0xffffffff', 0], ['2,4,stride-stride', 0],
+  ]) {
+    const vm = run('n=0\nlo=0x80000000\nhi=2147483647\nstride=1\nfor i=' + bounds + ' do n+=1 end')
+    assert.equal(vm.globals[0], count, bounds)
+  }
+  assert.match(build('for i=0,3,1e-50 do end').errors[0], /нулём/)
+  assert.equal(run('n=0\nfor i=1,5 do if i<4 then i=0 end n+=i end').globals[0], 9)
+  assert.equal(run('n=0\nfor i=1,5 do for k=1,3 do if k==2 then break end i=6 n+=i end end').globals[0], 30)
+  assert.equal(run('n=0\nfor i=0,499 do n+=i end').globals[0], 124750)
+})
+
 test('KraxASM entry, forward calls, per-function labels, source lines and hook arguments', () => {
   const vm = run('// test\n.globals 3\n.entry boot\n.fn boot\nJMP done\ndone: CALL answer 0\nSTORE_G 0\nRET\n' +
     '.fn answer\ndone: PUSH_I8 42\nRET\n.fn on_tick 1\nLOAD_L 0\nSTORE_G 1\nRET\n' +
@@ -173,6 +195,34 @@ test('preview formats float32 and budgets UTF-8 bytes separately from footer and
   const line = 'gfx.text("' + 'Ж'.repeat(47) + 'a",0,0)\n'
   assert.equal(run('draw\n' + line.repeat(8) + 'end').commands.length, 8)
   assert.throws(() => run('draw\n' + line.repeat(9) + 'end'), /лимит текста/)
+})
+
+test('preview agrees with output return types, optional arguments and LED scales', () => {
+  const vm = run('a=led.set(-2,200,300)\nb=led.hsv(-120,100,100)\nc=power.keep_awake(true)\n' +
+    'd=power.keep_awake(false)\ne=sys.fw()\ngfx.text(false,0.8,2,nil,nil)\nui.card(2,4,50,45,false)')
+  assert.deepEqual(vm.globals, [null, null, true, false, 'preview'])
+  assert.deepEqual(vm.commands, [['gfx.text', 'false', 0, 2, null, null], ['ui.card', 2, 4, 50, 45, 0]])
+  assert.equal(vm.led, 'rgb(0,0,255)')
+  assert.equal(run('led.hsv(0,1.0,0.5)').led, 'rgb(128,0,0)')
+  assert.equal(run('led.hsv(120,255,255)').led, 'rgb(0,255,0)')
+  assert.equal(run('led.set(-1,15.9,330)').led, 'rgb(0,15,255)')
+  assert.equal(run('led.hsv(60,0,0)').led, run('led.off()').led)
+})
+
+test('QR never turns part of an oversized payload into a working code', () => {
+  for (const [payload, ok] of [['', false], ['A'.repeat(95), true], ['2'.repeat(96), false],
+    ['Я'.repeat(39), true], ['a'.repeat(79), false], ['a' + '1'.repeat(78), false]]) {
+    const vm = run('ok=gfx.qr("' + payload + '",0,0,96)')
+    assert.equal(vm.globals[0], ok, payload)
+    assert.equal(vm.commands[0][1], ok ? payload : '')
+  }
+})
+
+test('tone queue is bounded, scales volume and clears on stop', () => {
+  const vm = run('audio.tone(100)\naudio.tone(13000,1000,120)\naudio.tone(440,0,25)\naudio.tone(440)\nfull=audio.tone(500)')
+  assert.deepEqual(vm.sounds, [[120, 80, 65], [12000, 500, 100], [440, 10, 25], [440, 80, 25]])
+  assert.equal(vm.globals[0], false)
+  assert.deepEqual(run('audio.tone(440,30,8)\naudio.stop()\naudio.tone(600)').sounds, [[600, 80, 65]])
 })
 
 test('pause, step, resume and held Enter preserve state', () => {

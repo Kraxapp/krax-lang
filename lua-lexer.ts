@@ -160,7 +160,10 @@ export function tokenizeLua(src: string): { tokens: LuaToken[]; errors: string[]
           errors.push(`Строка ${tokLine}:${tokCol}: некорректный hex-литерал`)
         }
         const raw = src.slice(start, i)
-        tokens.push({ type: 'num', val: raw, numVal: parseInt(raw, 16), isFloat: false, line: tokLine, col: tokCol })
+        const bits = parseInt(raw, 16)
+        if (bits > 0xffffffff) errors.push(`Строка ${tokLine}:${tokCol}: hex-литерал длиннее 32 бит`)
+        // KBC1 has a signed word. Preserve the bit pattern, including its high bit.
+        tokens.push({ type: 'num', val: raw, numVal: bits | 0, isFloat: false, line: tokLine, col: tokCol })
         continue
       }
       while (i < n && src[i] >= '0' && src[i] <= '9') advance(1)

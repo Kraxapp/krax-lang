@@ -241,7 +241,7 @@ export const SYSCALL_TABLE: ReadonlyArray<SyscallDef> = [
   { id: 0x0009, name: 'gfx.pixel', namespace: 'gfx', minArgs: 3, maxArgs: 3, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.pixel(x, y, color)', returns: 'nil', description: 'Пиксель на экране 240×135' },
   { id: 0x000a, name: 'gfx.text', namespace: 'gfx', minArgs: 3, maxArgs: 6, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.text(str, x, y, size?, color?, align?)', returns: 'nil', description: 'Вывод текста (роль 0..5 или "micro"|"sm"|"md"|"mono"|"lg"|"xl", цвет, "left"|"center"|"right")' },
   { id: 0x000b, name: 'gfx.bar', namespace: 'gfx', minArgs: 6, maxArgs: 7, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.bar(x, y, w, h, pct, color, bg?)', returns: 'nil', description: 'Полоса прогресса 0..100%' },
-  { id: 0x000c, name: 'gfx.qr', namespace: 'gfx', minArgs: 4, maxArgs: 6, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.qr(payload, x, y, size, dark?, light?)', returns: 'nil', description: 'Рендеринг QR-кода на экране' },
+  { id: 0x000c, name: 'gfx.qr', namespace: 'gfx', minArgs: 4, maxArgs: 6, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.qr(payload, x, y, size, dark?, light?)', returns: 'bool', description: 'Создаёт QR-код до версии 4. Возвращает false для пустой или слишком длинной строки. Лимит 78 байт UTF-8 или 95 знаков в режиме QR Alphanumeric' },
   { id: 0x000d, name: 'gfx.rgb565', namespace: 'gfx', minArgs: 3, maxArgs: 3, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.rgb565(r, g, b)', returns: 'int', description: 'Упаковать RGB888 в 16-битный цвет RGB565' },
 
   // UI (0x0010..0x0017)
@@ -262,7 +262,7 @@ export const SYSCALL_TABLE: ReadonlyArray<SyscallDef> = [
 
   // LED WS2812 (0x0020..0x0022)
   { id: 0x0020, name: 'led.set', namespace: 'led', minArgs: 3, maxArgs: 3, permBit: KBC_PERM_BITS.led, addonPerm: 'hw.led', signature: 'led.set(r, g, b)', returns: 'nil', description: 'Установить цвет WS2812 (GPIO21), 0..255' },
-  { id: 0x0021, name: 'led.hsv', namespace: 'led', minArgs: 3, maxArgs: 3, permBit: KBC_PERM_BITS.led, addonPerm: 'hw.led', signature: 'led.hsv(h, s, v)', returns: 'nil', description: 'Цвет в HSV (h: 0..359, s/v: 0..255 или 0..1)' },
+  { id: 0x0021, name: 'led.hsv', namespace: 'led', minArgs: 3, maxArgs: 3, permBit: KBC_PERM_BITS.led, addonPerm: 'hw.led', signature: 'led.hsv(h, s, v)', returns: 'nil', description: 'Цвет в HSV. h в градусах, s и v в процентах. Для дробных значений до единицы шкала 0…1, для значений выше 100 шкала 0…255' },
   { id: 0x0022, name: 'led.off', namespace: 'led', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.led, addonPerm: 'hw.led', signature: 'led.off()', returns: 'nil', description: 'Выключить светодиод WS2812' },
 
   // Audio & Mic ES8311 (0x0024..0x0028)
@@ -292,7 +292,7 @@ export const SYSCALL_TABLE: ReadonlyArray<SyscallDef> = [
   { id: 0x003a, name: 'power.pct', aliases: ['power.battery_pct'], namespace: 'power', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.power, addonPerm: 'hw.power', signature: 'power.pct()', returns: 'int', description: 'Уровень заряда батареи (0..100%)' },
   { id: 0x003b, name: 'power.mv', aliases: ['power.voltage_mv'], namespace: 'power', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.power, addonPerm: 'hw.power', signature: 'power.mv()', returns: 'int', description: 'Напряжение батареи в милливольтах' },
   { id: 0x003c, name: 'power.charging', namespace: 'power', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.power, addonPerm: 'hw.power', signature: 'power.charging()', returns: 'bool', description: 'Идёт ли зарядка по USB-C' },
-  { id: 0x003d, name: 'power.keep_awake', namespace: 'power', minArgs: 1, maxArgs: 1, permBit: KBC_PERM_BITS.power, addonPerm: 'hw.power', signature: 'power.keep_awake(enable)', returns: 'nil', description: 'Запретить автосон экрана и платы' },
+  { id: 0x003d, name: 'power.keep_awake', namespace: 'power', minArgs: 1, maxArgs: 1, permBit: KBC_PERM_BITS.power, addonPerm: 'hw.power', signature: 'power.keep_awake(enable)', returns: 'bool', description: 'Включает или снимает запрет автосна. Возвращает новое состояние запрета' },
 
   // Sys & Store (0x0040..0x0045)
   { id: 0x0040, name: 'sys.millis', aliases: ['sys.uptime'], namespace: 'sys', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'sys.millis()', returns: 'int', description: 'Время с момента запуска платы (мс)' },

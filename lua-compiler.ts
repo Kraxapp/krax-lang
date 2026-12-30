@@ -14,6 +14,26 @@ import { CodeBuffer } from './packer.ts'
 import type { LuaExpr, LuaStmt } from './lua-parser.ts'
 import type { CompiledFuncInfo } from './types.ts'
 
+function numericLiteral(expr: LuaExpr) {
+  const negated = expr.kind === 'unary' && expr.op === '-'
+  const arg = negated ? expr.arg : expr
+  if (arg.kind !== 'num') return null
+  const n = negated && (arg.isFloat || arg.value !== -2147483648) ? -arg.value : arg.value
+  const isFloat = arg.isFloat || n < -2147483648 || n > 2147483647
+  return { value: isFloat ? Math.fround(n) : n, isFloat }
+}
+
+// Only loop bodies that write to the visible variable need a separate cursor.
+// A shadowed assignment can conservatively reserve one extra local.
+function assignsName(body: LuaStmt[], name: string): boolean {
+  return body.some(st => {
+    if (st.kind === 'assign') return st.targets.some(t => t.kind === 'var' && t.name === name)
+    if (st.kind === 'if') return st.branches.some(b => assignsName(b.body, name)) ||
+      (st.elseBody !== null && assignsName(st.elseBody, name))
+    return 'body' in st && assignsName(st.body, name)
+  })
+}
+
 interface LuaFuncMeta {
   index: number
   name: string
@@ -475,93 +495,8 @@ export class LuaCompiler {
         return
       }
 
-      case 'for_num': {
-        // All three expressions see the outer scope. Hidden slots cannot shadow user identifiers.
-        this.compileExpr(st.start)
-        this.compileExpr(st.stop)
-
-        let constStep: number | null = null
-        if (!st.step) {
-          constStep = 1
-          this.emitNum(1, false)
-        } else {
-          if (st.step.kind === 'num') constStep = st.step.value
-          else if (st.step.kind === 'unary' && st.step.op === '-' && st.step.arg.kind === 'num') {
-            constStep = -st.step.arg.value
-          }
-          this.compileExpr(st.step)
-        }
-        if (constStep === 0) this.errors.push(`Строка ${st.line}: шаг цикла for не может быть нулём`)
-        this.pushScope()
-        const varSlot = this.allocLocal(st.varName)
-        const stopSlot = this.allocLocal('(for limit)')
-        const stepSlot = this.allocLocal('(for step)')
-        this.code.u8(OP.STORE_L)
-        this.code.u8(stepSlot)
-        this.code.u8(OP.STORE_L)
-        this.code.u8(stopSlot)
-        this.code.u8(OP.STORE_L)
-        this.code.u8(varSlot)
-
-        const loopHead = this.freshLabel('for_head')
-        const loopBody = this.freshLabel('for_body')
-        const loopEnd = this.freshLabel('for_end')
-        if (constStep === null) {
-          this.code.u8(OP.LOAD_L)
-          this.code.u8(stepSlot)
-          this.code.emitJump(OP.JZ, loopEnd)
-        }
-        this.code.defineLabel(loopHead)
-
-        if (constStep !== null) {
-          this.code.u8(OP.LOAD_L)
-          this.code.u8(varSlot)
-          this.code.u8(OP.LOAD_L)
-          this.code.u8(stopSlot)
-          this.code.u8(constStep >= 0 ? OP.LE : OP.GE)
-          this.code.emitJump(OP.JZ, loopEnd)
-        } else {
-          const negCheck = this.freshLabel('for_neg')
-          this.code.u8(OP.LOAD_L)
-          this.code.u8(stepSlot)
-          this.emitNum(0, false)
-          this.code.u8(OP.GE)
-          this.code.emitJump(OP.JZ, negCheck)
-          this.code.u8(OP.LOAD_L)
-          this.code.u8(varSlot)
-          this.code.u8(OP.LOAD_L)
-          this.code.u8(stopSlot)
-          this.code.u8(OP.LE)
-          this.code.emitJump(OP.JZ, loopEnd)
-          this.code.emitJump(OP.JMP, loopBody)
-          this.code.defineLabel(negCheck)
-          this.code.u8(OP.LOAD_L)
-          this.code.u8(varSlot)
-          this.code.u8(OP.LOAD_L)
-          this.code.u8(stopSlot)
-          this.code.u8(OP.GE)
-          this.code.emitJump(OP.JZ, loopEnd)
-        }
-
-        this.code.defineLabel(loopBody)
-        this.loopStack.push({ breakLabel: loopEnd })
-        this.pushScope()
-        for (const inner of st.body) this.compileStmt(inner, false)
-        this.popScope()
-        this.loopStack.pop()
-
-        this.code.u8(OP.LOAD_L)
-        this.code.u8(varSlot)
-        this.code.u8(OP.LOAD_L)
-        this.code.u8(stepSlot)
-        this.code.u8(OP.ADD)
-        this.code.u8(OP.STORE_L)
-        this.code.u8(varSlot)
-        this.code.emitJump(OP.JMP, loopHead)
-        this.code.defineLabel(loopEnd)
-        this.popScope()
-        return
-      }
+      case 'for_num':
+        return this.compileNumericFor(st)
 
       case 'do': {
         this.pushScope()
@@ -592,6 +527,100 @@ export class LuaCompiler {
         return
       }
     }
+  }
+
+  private compileNumericFor(st: Extract<LuaStmt, { kind: 'for_num' }>) {
+    const start = numericLiteral(st.start)
+    const stop = numericLiteral(st.stop)
+    const step = st.step ? numericLiteral(st.step) : { value: 1, isFloat: false }
+    if (step?.value === 0) this.errors.push(`Строка ${st.line}: шаг цикла for не может быть нулём`)
+
+    // Evaluate bounds once in the outer scope. Literal steps can be emitted
+    // directly at the back-edge, saving a local and the initial store.
+    this.compileExpr(st.start)
+    this.compileExpr(st.stop)
+    if (!step && st.step) this.compileExpr(st.step)
+    this.pushScope()
+    const visible = this.allocLocal(st.varName)
+    const cursor = assignsName(st.body, st.varName) ? this.allocLocal('(for index)') : visible
+    const limit = this.allocLocal('(for limit)')
+    const local = (op: number, slot: number) => {
+      this.code.u8(op)
+      this.code.u8(slot)
+    }
+    const stride = step ? -1 : this.allocLocal('(for step)')
+    if (!step) local(OP.STORE_L, stride)
+    local(OP.STORE_L, limit)
+    local(OP.STORE_L, cursor)
+
+    const head = this.freshLabel('for_head')
+    const down = this.freshLabel('for_down')
+    const body = this.freshLabel('for_body')
+    const end = this.freshLabel('for_end')
+    const jumpIfNegative = (label: string) => {
+      local(OP.LOAD_L, stride)
+      this.emitNum(0, false)
+      this.code.u8(OP.LT)
+      this.code.emitJump(OP.JNZ, label)
+    }
+    const checkLimit = (op: number) => {
+      local(OP.LOAD_L, cursor)
+      local(OP.LOAD_L, limit)
+      this.code.u8(op)
+      this.code.emitJump(OP.JZ, end)
+    }
+    if (!step) {
+      local(OP.LOAD_L, stride)
+      this.code.emitJump(OP.JZ, end)
+      jumpIfNegative(down)
+    }
+    this.code.defineLabel(head)
+    checkLimit(step && step.value < 0 ? OP.GE : OP.LE)
+    if (!step) {
+      this.code.emitJump(OP.JMP, body)
+      this.code.defineLabel(down)
+      checkLimit(OP.GE)
+    }
+
+    this.code.defineLabel(body)
+    if (visible !== cursor) {
+      local(OP.LOAD_L, cursor)
+      local(OP.STORE_L, visible)
+    }
+    this.loopStack.push({ breakLabel: end })
+    this.pushScope()
+    for (const inner of st.body) this.compileStmt(inner, false)
+    this.popScope()
+    this.loopStack.pop()
+
+    // An int32 step can wrap and a float32 step can round back to the
+    // current value. Require strict progress unless the bounds prove it.
+    const safe = start && stop && step && !start.isFloat && !stop.isFloat && !step.isFloat &&
+      stop.value + step.value >= -2147483648 && stop.value + step.value <= 2147483647
+    local(OP.LOAD_L, cursor)
+    if (!safe) this.code.u8(OP.DUP)
+    if (step) this.emitNum(step.value, step.isFloat)
+    else local(OP.LOAD_L, stride)
+    this.code.u8(OP.ADD)
+    if (!safe) this.code.u8(OP.DUP)
+    local(OP.STORE_L, cursor)
+    if (safe) {
+      this.code.emitJump(OP.JMP, head)
+    } else if (step) {
+      this.code.u8(step.value > 0 ? OP.LT : OP.GT)
+      this.code.emitJump(OP.JNZ, head)
+    } else {
+      const descending = this.freshLabel('for_decrement')
+      jumpIfNegative(descending)
+      this.code.u8(OP.LT)
+      this.code.emitJump(OP.JNZ, head)
+      this.code.emitJump(OP.JMP, end)
+      this.code.defineLabel(descending)
+      this.code.u8(OP.GT)
+      this.code.emitJump(OP.JNZ, down)
+    }
+    this.code.defineLabel(end)
+    this.popScope()
   }
 
   private resolveDottedChain(expr: LuaExpr): string[] | null {
@@ -757,7 +786,8 @@ export class LuaCompiler {
 
       case 'unary': {
         if (expr.op === '-' && expr.arg.kind === 'num') {
-          this.emitNum(-expr.arg.value, expr.arg.isFloat)
+          const literal = numericLiteral(expr)!
+          this.emitNum(literal.value, literal.isFloat)
           return
         }
         this.compileExpr(expr.arg)
