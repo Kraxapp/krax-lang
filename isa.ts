@@ -20,6 +20,7 @@ export const VM_LIMITS = {
   instructions: 48000,
   drawCommands: 128,
   drawTextBytes: 768,
+  drawQrCodes: 2,
 } as const
 export const MAX_KBC_STACK = VM_LIMITS.stack
 export const KBC_ABSENT_FN = 0xffff
@@ -241,7 +242,7 @@ export const SYSCALL_TABLE: ReadonlyArray<SyscallDef> = [
   { id: 0x0009, name: 'gfx.pixel', namespace: 'gfx', minArgs: 3, maxArgs: 3, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.pixel(x, y, color)', returns: 'nil', description: 'Пиксель на экране 240×135' },
   { id: 0x000a, name: 'gfx.text', namespace: 'gfx', minArgs: 3, maxArgs: 6, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.text(str, x, y, size?, color?, align?)', returns: 'nil', description: 'Вывод текста (роль 0..5 или "micro"|"sm"|"md"|"mono"|"lg"|"xl", цвет, "left"|"center"|"right")' },
   { id: 0x000b, name: 'gfx.bar', namespace: 'gfx', minArgs: 6, maxArgs: 7, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.bar(x, y, w, h, pct, color, bg?)', returns: 'nil', description: 'Полоса прогресса 0..100%' },
-  { id: 0x000c, name: 'gfx.qr', namespace: 'gfx', minArgs: 4, maxArgs: 6, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.qr(payload, x, y, size, dark?, light?)', returns: 'bool', description: 'Создаёт QR-код до версии 4. Возвращает false для пустой или слишком длинной строки. Лимит 78 байт UTF-8 или 95 знаков в режиме QR Alphanumeric' },
+  { id: 0x000c, name: 'gfx.qr', namespace: 'gfx', minArgs: 4, maxArgs: 6, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.qr(payload, x, y, size, dark?, light?)', returns: 'bool', description: 'Создаёт QR-код до версии 4. В кадре помещаются два разных кода. Возвращает false для пустой или слишком длинной строки. Лимит 78 байт UTF-8 или 95 знаков в режиме QR Alphanumeric' },
   { id: 0x000d, name: 'gfx.rgb565', namespace: 'gfx', minArgs: 3, maxArgs: 3, permBit: KBC_PERM_BITS.ui, addonPerm: 'ui', signature: 'gfx.rgb565(r, g, b)', returns: 'int', description: 'Упаковать RGB888 в 16-битный цвет RGB565' },
 
   // UI (0x0010..0x0017)
@@ -266,7 +267,7 @@ export const SYSCALL_TABLE: ReadonlyArray<SyscallDef> = [
   { id: 0x0022, name: 'led.off', namespace: 'led', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.led, addonPerm: 'hw.led', signature: 'led.off()', returns: 'nil', description: 'Выключить светодиод WS2812' },
 
   // Audio & Mic ES8311 (0x0024..0x0028)
-  { id: 0x0024, name: 'audio.tone', namespace: 'audio', minArgs: 1, maxArgs: 3, permBit: KBC_PERM_BITS.audio, addonPerm: 'hw.audio', signature: 'audio.tone(hz, ms?, volume?)', returns: 'bool', description: 'Воспроизвести тон заданной частоты на динамике ES8311' },
+  { id: 0x0024, name: 'audio.tone', namespace: 'audio', minArgs: 1, maxArgs: 3, permBit: KBC_PERM_BITS.audio, addonPerm: 'hw.audio', signature: 'audio.tone(hz, ms?, volume?)', returns: 'bool', description: 'Добавить сигнал длительностью 10…500 мс в очередь из четырёх сигналов. Возвращает false при заполнении очереди или ошибке динамика' },
   { id: 0x0025, name: 'audio.stop', namespace: 'audio', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.audio, addonPerm: 'hw.audio', signature: 'audio.stop()', returns: 'nil', description: 'Остановить воспроизведение звука' },
   { id: 0x0026, name: 'mic.start', namespace: 'mic', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.mic, addonPerm: 'hw.mic', signature: 'mic.start()', returns: 'nil', description: 'Запустить захват микрофона ES8311' },
   { id: 0x0027, name: 'mic.level', aliases: ['mic.level_db'], namespace: 'mic', minArgs: 0, maxArgs: 0, permBit: KBC_PERM_BITS.mic, addonPerm: 'hw.mic', signature: 'mic.level()', returns: 'float', description: 'Текущий уровень сигнала микрофона (RMS / dB)' },

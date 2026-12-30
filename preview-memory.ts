@@ -23,10 +23,16 @@ function floatText(n: number) {
   if (Number.isNaN(n)) return 'nan'
   if (!Number.isFinite(n)) return n < 0 ? '-inf' : 'inf'
   if (Math.abs(n) < 2147483520 && Math.abs(n - Math.round(n)) < 1e-5) return String(Math.round(n))
-  const [mantissa, power] = n.toExponential(3).split('e')
+  const [text, power] = n.toExponential(3).split('e')
   const exponent = Number(power)
-  if (exponent >= -4 && exponent < 4) return String(Number(n.toPrecision(4)))
-  return String(Number(mantissa)) + 'e' + (exponent < 0 ? '-' : '+') + String(Math.abs(exponent)).padStart(2, '0')
+  // JavaScript rounds decimal ties away from zero. The board's %.4g
+  // rounds ties to even. Scale the original float32, avoiding reciprocal
+  // powers that would introduce an extra rounding before the tie test.
+  const scale = 10 ** Math.abs(3 - exponent)
+  const scaled = exponent <= 3 ? Math.abs(n) * scale : Math.abs(n) / scale
+  const mantissa = scaled % 2 === 0.5 ? Math.sign(n) * Math.floor(scaled) / 1000 : Number(text)
+  if (exponent >= -4 && exponent < 4) return String(Number(`${mantissa}e${exponent}`))
+  return String(mantissa) + 'e' + (exponent < 0 ? '-' : '+') + String(Math.abs(exponent)).padStart(2, '0')
 }
 
 export class FloatValue {

@@ -218,10 +218,35 @@ test('QR never turns part of an oversized payload into a working code', () => {
   }
 })
 
+test('two distinct QR payloads keep their own slots across a frame', () => {
+  const cmds = ['first', 'second', 'first', 'third'].map((p, i) => 'q' + i + '=gfx.qr("' + p + '",1,2,88)')
+  const vm = run(cmds.join('\n'))
+  assert.deepEqual(vm.globals, [true, true, true, false])
+  assert.deepEqual(vm.commands.map(c => c[1]), ['first', 'second', 'first', ''])
+  assert.equal(run(cmds.join('\n') + '\ngfx.clear()\nq4=gfx.qr("third",1,2,88)').globals[4], true)
+})
+
+test('four significant digits use round-to-even for exact float32 midpoints', () => {
+  const values = [1.0625, 1.1875, -1.3125, 2.5625, 10.125, 11.375, -0.0078125, -75.625]
+  const source = values.map((n, i) => 'x' + i + '=tostring(' + n + ')').join('\n')
+  assert.deepEqual(run(source).globals, ['1.062', '1.188', '-1.312', '2.562', '10.12', '11.38', '-0.007812', '-75.62'])
+})
+
 test('tone queue is bounded, scales volume and clears on stop', () => {
   const vm = run('audio.tone(100)\naudio.tone(13000,1000,120)\naudio.tone(440,0,25)\naudio.tone(440)\nfull=audio.tone(500)')
   assert.deepEqual(vm.sounds, [[120, 80, 65], [12000, 500, 100], [440, 10, 25], [440, 80, 25]])
   assert.equal(vm.globals[0], false)
+  const timed = new Preview(compile('ok=false\nfunction on_tick(t)\n ok=audio.tone(550,10)\nend'))
+  timed.clock = 0xfffffffe
+  timed.run('mount')
+  for (let i = 0; i < 5; i++) {
+    timed.run('tick')
+    timed.sounds.splice(0)
+    assert.equal(timed.globals[0], i < 4)
+  }
+  timed.clock = 8
+  timed.run('tick')
+  assert.equal(timed.globals[0], true)
   assert.deepEqual(run('audio.tone(440,30,8)\naudio.stop()\naudio.tone(600)').sounds, [[600, 80, 65]])
 })
 

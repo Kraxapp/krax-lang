@@ -90,6 +90,12 @@ export class Preview {
   data: DataView
   globals: Value[] = []
   private drawing: Draw[] = []
+  private readonly qrCodes = new Set<string>()
+  private clearDrawing() {
+    this.drawing = []
+    this.textUsed = 0
+    this.qrCodes.clear()
+  }
   private footer?: Draw
   private toast?: Draw
   private toastTime = 0
@@ -104,6 +110,8 @@ export class Preview {
   notes = new Set<string>()
   sounds: number[][] = []
   private volume = 65
+  private readonly toneEnds: number[] = []
+  audioReset = false
   led = ledOff
   firmwareVersion = 'preview'
   keepAwake = false
@@ -163,6 +171,7 @@ export class Preview {
       this.runner = this.dispatch(event)
     }
     this.paused = false
+    this.audioReset = false
     this.step = step
     try {
       this.paused = !this.runner!.next().done
@@ -183,10 +192,7 @@ export class Preview {
       this.lastRole = role
       this.gas = Preview.GAS_LIMIT
       this.halted = false
-      if (role === 'draw') {
-        this.drawing = []
-        this.textUsed = 0
-      }
+      if (role === 'draw') this.clearDrawing()
       const args: Value[] = []
       if (role === 'tick') {
         if (fn.argCount >= 2) args.push(null)
@@ -420,6 +426,8 @@ export class Preview {
         return this.keepAwake
       case 'audio.stop':
         this.sounds.length = 0
+        this.toneEnds.length = 0
+        this.audioReset = true
         this.volume = 65
         return null
       case 'ui.width':
@@ -450,7 +458,7 @@ export class Preview {
         if (a instanceof FloatValue || typeof a === 'number') return a
         if (typeof a === 'boolean') return Number(a)
         if (typeof a !== 'string') return null
-        const raw = a.trim()
+        const raw = a.replace(/^[\t-\r ]+|[\t-\r ]+$/g, '')
         if (!/^[+-]?(?:0x[0-9a-f]+|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)$/i.test(raw)) return null
         const hex = /^[+-]?0x/i.test(raw)
         const n = hex ? parseInt(raw, 16) : Number(raw)
@@ -519,17 +527,18 @@ export class Preview {
         this.led = hsv(x, y, num(c), b instanceof FloatValue || c instanceof FloatValue)
         return null
       case 'audio.tone': {
-        if (this.sounds.length >= 4) return false
+        while (this.toneEnds.length && ((this.clock - this.toneEnds[0]) | 0) >= 0) this.toneEnds.shift()
+        if (this.toneEnds.length >= 4) return false
         if (args.length >= 3) this.volume = clamp(int(c), 0, 100)
-        this.sounds.push([clamp(int(a), 120, 12000), args.length >= 2 ? clamp(int(b), 10, 500) : 80, this.volume])
+        const ms = args.length >= 2 ? clamp(int(b), 10, 500) : 80
+        this.toneEnds.push(((this.toneEnds.at(-1) ?? this.clock) + ms) >>> 0)
+        if (this.sounds.length >= 4) this.sounds.shift()
+        this.sounds.push([clamp(int(a), 120, 12000), ms, this.volume])
         return true
       }
       default:
         if (name.startsWith('gfx.') || name.startsWith('ui.')) {
-          if (name === 'gfx.clear') {
-            this.drawing = []
-            this.textUsed = 0
-          }
+          if (name === 'gfx.clear') this.clearDrawing()
           const visible = args.map(v => {
             const item = scalar(v)
             return typeof item === 'string' || item === null ? item : int(v)
@@ -537,7 +546,8 @@ export class Preview {
           const qr = name === 'gfx.qr'
           if (qr) {
             const payload = typeof a === 'string' ? a : str(a)
-            visible[0] = supportsQrPayload(payload) ? payload : ''
+            if (this.qrCodes.size < VM_LIMITS.drawQrCodes && supportsQrPayload(payload)) this.qrCodes.add(payload)
+            visible[0] = this.qrCodes.has(payload) ? payload : ''
           }
           if (name === 'ui.card' && typeof a !== 'string' && args.length >= 5) visible[4] = Number(truth(args[4]))
           const text = (index: number, limit: number) => {
